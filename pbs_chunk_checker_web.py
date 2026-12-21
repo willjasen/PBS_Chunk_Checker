@@ -706,9 +706,10 @@ class Scanner:
 # =============================================================================
 
 def fmt_bytes(n: Optional[int]) -> str:
+    """Human-readable size with a space before the unit, e.g. '231.8 GiB'."""
     if n is None:
         return "–"
-    return pcc.human_readable_size(int(n))
+    return re.sub(r"(\d)([A-Za-z])", r"\1 \2", pcc.human_readable_size(int(n)), count=1)
 
 
 def fmt_duration(sec: Optional[float]) -> str:
