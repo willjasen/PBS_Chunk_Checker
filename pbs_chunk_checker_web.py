@@ -306,7 +306,17 @@ OWNER_BITS = 24
 OWNER_MASK = (1 << OWNER_BITS) - 1
 
 
-def scan_datastore(name: str, cfg: Config, progress: Progress) -> Dict[str, Any]:
+def file_stamp(path: str) -> Tuple[int, int]:
+    """Size and mtime of a file; (-1, -1) if it cannot be read."""
+    try:
+        st = os.stat(path)
+        return st.st_size, st.st_mtime_ns
+    except OSError:
+        return -1, -1
+
+
+def scan_datastore(name: str, cfg: Config, progress: Progress,
+                   group_cache: Optional[Dict[Tuple[str, str], Dict[str, Any]]] = None) -> Dict[str, Any]:
     """Scan one datastore and return its result dictionary."""
     started = time.time()
     progress.update(completed=[])
@@ -386,16 +396,27 @@ def scan_datastore(name: str, cfg: Config, progress: Progress) -> Dict[str, Any]
                     if f.name.endswith((".fidx", ".didx")):
                         index_files.append(str(f))
 
+            # A group whose index files are unchanged since the last scan is not read again.
+            stamp_sig = tuple((f,) + file_stamp(f) for f in sorted(index_files))
+            cached = group_cache.get((name, label)) if group_cache is not None else None
+            reuse = cached is not None and cached["sig"] == stamp_sig
             digest_counter: Dict[str, int] = {}
+            sizes: Dict[str, Tuple[int, bool]] = {}
             g_errors = 0
-            for (digests, err), fpath in zip(pool.map(inspect_index, index_files), index_files):
-                if err:
-                    g_errors += 1
-                    if len(error_examples) < 20:
-                        error_examples.append(f"{fpath}: {err}")
-                    continue
-                for d in digests:
-                    digest_counter[d] = digest_counter.get(d, 0) + 1
+            if reuse:
+                digest_counter = cached["counter"]
+                g_errors = cached["errors"]
+                sizes = cached["sizes"]
+                progress.update(phase="unchanged")
+            else:
+                for (digests, err), fpath in zip(pool.map(inspect_index, index_files), index_files):
+                    if err:
+                        g_errors += 1
+                        if len(error_examples) < 20:
+                            error_examples.append(f"{fpath}: {err}")
+                        continue
+                    for d in digests:
+                        digest_counter[d] = digest_counter.get(d, 0) + 1
 
             progress.update(phase="chunks")
             new_digests = []
@@ -406,7 +427,10 @@ def scan_datastore(name: str, cfg: Config, progress: Progress) -> Dict[str, Any]
                     new_digests.append(d)
                 elif entry & OWNER_MASK != gi + 1:
                     chunk_map[key] = entry & ~OWNER_MASK
-            for d, (size, missing) in zip(new_digests, pool.map(stat_digest, new_digests)):
+            to_stat = [d for d in new_digests if d not in sizes]
+            stat_map = dict(zip(to_stat, pool.map(stat_digest, to_stat)))
+            for d in new_digests:
+                size, missing = sizes[d] if d in sizes else stat_map[d]
                 chunk_map[bytes.fromhex(d)] = (size << OWNER_BITS) | (gi + 1)
                 if missing:
                     missing_set.add(bytes.fromhex(d))
@@ -421,6 +445,14 @@ def scan_datastore(name: str, cfg: Config, progress: Progress) -> Dict[str, Any]
                 logical += size * count
             refs = sum(digest_counter.values())
             g_missing = sum(1 for d in digest_counter if bytes.fromhex(d) in missing_set) if missing_set else 0
+
+            if not reuse and group_cache is not None:
+                sizes = {}
+                for d in digest_counter:
+                    packed = chunk_map[bytes.fromhex(d)]
+                    sizes[d] = (packed >> OWNER_BITS, bytes.fromhex(d) in missing_set)
+                group_cache[(name, label)] = {"sig": stamp_sig, "counter": digest_counter,
+                                              "errors": g_errors, "sizes": sizes}
 
             age_h = (now - newest_ts) / 3600.0 if newest_ts else None
             stale = age_h is None or age_h > cfg.stale_hours
@@ -513,6 +545,8 @@ class Scanner:
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
         self.progress = Progress()
+        # Per-group results from the last scan, reused while a group's index files are unchanged.
+        self.group_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._run_lock = threading.Lock()
         self._result_lock = threading.Lock()
         self._wake = threading.Event()
@@ -585,7 +619,7 @@ class Scanner:
                 self.progress.update(datastore=name, datastore_index=i + 1,
                                      datastore_total=len(names))
                 try:
-                    ds_results.append(scan_datastore(name, self.cfg, self.progress))
+                    ds_results.append(scan_datastore(name, self.cfg, self.progress, self.group_cache))
                 except Exception as exc:  # keep the service alive on unexpected errors
                     log(f"Scan of datastore {name} failed: {exc!r}")
                     ds_results.append({"name": name, "status": STATUS_CRITICAL,
