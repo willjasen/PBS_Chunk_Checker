@@ -602,6 +602,7 @@ class Scanner:
         self._result_lock = threading.Lock()
         self._wake = threading.Event()
         self._only: Optional[List[str]] = None  # datastores for the next manual scan, None = all
+        self._ds_paths: Dict[str, Optional[str]] = {}
         self._stop = threading.Event()
         self._cancelled_at = 0.0
         self.state_file = Path(cfg.state_dir) / "last_scan.json"
@@ -1017,6 +1018,31 @@ def live_view(data: Optional[Dict[str, Any]], partial: Dict[str, Any]) -> Dict[s
     return base
 
 
+def live_disk(scanner: Scanner, name: str) -> Optional[Dict[str, Any]]:
+    """Filesystem usage of a datastore read now, so the box shows before any scan."""
+    if name not in scanner._ds_paths:
+        try:
+            scanner._ds_paths[name] = pcc.get_datastore_path(name)
+        except (Exception, SystemExit):
+            scanner._ds_paths[name] = None
+    path = scanner._ds_paths[name]
+    if not path:
+        return None
+    try:
+        du = shutil.disk_usage(path)
+    except OSError:
+        return None
+    return {"total": du.total, "used": du.used, "free": du.free,
+            "used_pct": round(du.used / du.total * 100.0, 2) if du.total else 0.0}
+
+
+def disk_tile(disk: Dict[str, Any]) -> str:
+    e = html.escape
+    return (f"<div class='tile'><b>{disk['used_pct']}%</b><span>Disk used · "
+            f"{e(fmt_bytes(disk['used']))} of {e(fmt_bytes(disk['total']))}</span>"
+            f"<div class='bar'><i style='width:{min(100, disk['used_pct'])}%'></i></div></div>")
+
+
 def ds_scan_button(scanner: Scanner, name: str) -> str:
     """A Scan now button for one datastore section (empty when manual scans are disabled)."""
     if not scanner.cfg.allow_manual_scan:
@@ -1090,11 +1116,9 @@ def render_page(scanner: Scanner) -> str:
             w("<div class='tiles'>")
             for lab, val in tiles:
                 w(f"<div class='tile'><b>{e(str(val))}</b><span>{e(lab)}</span></div>")
-            disk = d.get("disk")
+            disk = d.get("disk") or live_disk(scanner, d["name"])
             if disk:
-                w(f"<div class='tile'><b>{disk['used_pct']}%</b><span>Disk used · "
-                  f"{e(fmt_bytes(disk['used']))} of {e(fmt_bytes(disk['total']))}</span>"
-                  f"<div class='bar'><i style='width:{min(100, disk['used_pct'])}%'></i></div></div>")
+                w(f"<div class='tiles'>{disk_tile(disk)}</div>")
             w("</div>")
             groups = d.get("groups", [])
             if groups:
@@ -1127,7 +1151,9 @@ def render_page(scanner: Scanner) -> str:
     for name in cfg.datastores:
         if name not in shown:
             w(f"<div class='card'><div class='ds-head'><h2>{e(name)} <span class='badge b-unknown'>unknown</span></h2>"
-              f"{ds_scan_button(scanner, name)}</div><div class='muted'>Not scanned yet.</div></div>")
+              f"{ds_scan_button(scanner, name)}</div>"
+              + (f"<div class='tiles'>{disk_tile(disk)}</div>" if (disk := live_disk(scanner, name)) else "")
+              + "<div class='muted'>Not scanned yet.</div></div>")
     w("<div class='muted'>“Referenced” is the deduplicated size of all chunks a group uses "
       "(what PBS_Chunk_Checker reports). “Only this group” is the space that would be freed "
       "after pruning the group and running garbage collection. "

@@ -433,8 +433,21 @@ def run_cmd(
         raise
 
 
+PBS_DATASTORE_BASE = "/mnt/datastore"
+
+
+def resolve_datastore_path(path: str) -> str:
+    """PBS keeps an absolute datastore path as is; a relative one is under /mnt/datastore."""
+    return path if os.path.isabs(path) else os.path.join(PBS_DATASTORE_BASE, path)
+
+
 def get_datastore_path(datastore_name: str) -> str:
     """Resolve the filesystem path of a PBS datastore via proxmox-backup-manager."""
+    return resolve_datastore_path(_get_datastore_path_as_configured(datastore_name))
+
+
+def _get_datastore_path_as_configured(datastore_name: str) -> str:
+    """The path exactly as PBS reports it, which may be relative."""
     last_error = ""
     try:
         cp = run_cmd(

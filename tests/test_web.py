@@ -201,6 +201,17 @@ class WebServiceTest(unittest.TestCase):
         self.assertEqual([d["name"] for d in result["datastores"]], ["store1"])
         self.assertIn("class='ds-scan' data-ds='store1'", web.render_page(scanner))
 
+    def test_relative_datastore_path_resolves_under_mnt_datastore(self):
+        self.assertEqual(pcc.resolve_datastore_path("resicom-usb1"), "/mnt/datastore/resicom-usb1")
+        self.assertEqual(pcc.resolve_datastore_path("/srv/pbs/ds1"), "/srv/pbs/ds1")
+
+    def test_disk_box_shows_before_any_scan(self):
+        fresh = tempfile.mkdtemp()
+        cfg = web.parse_args(["--state-dir", fresh, "--port", "0", "--datastore", "store1"])
+        page = web.render_page(web.Scanner(cfg))
+        self.assertIn("Disk used", page)
+        self.assertIn("Not scanned yet.", page)
+
     def test_http_endpoints(self):
         server = web.ThreadingHTTPServer(("127.0.0.1", 0), web.make_handler(self.scanner))
         threading.Thread(target=server.serve_forever, daemon=True).start()
