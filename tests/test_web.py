@@ -196,6 +196,26 @@ class WebServiceTest(unittest.TestCase):
                 self.assertGreaterEqual(len(partial["datastores"][0]["groups"]),
                                         len(first["datastores"][0]["groups"]))
 
+    def test_no_timer_scan_at_start_when_disabled(self):
+        import copy
+        cfg = copy.copy(self.cfg)
+        cfg.scan_on_start = False
+        cfg.interval_hours = 1
+        scanner = web.Scanner(cfg)
+        scanner.result = None
+        self.assertFalse(scanner._due())  # no saved result, no startup scan
+        scanner._started -= 2 * 3600      # after the interval has passed, it is due
+        self.assertTrue(scanner._due())
+
+    def test_startup_scan_when_enabled_and_no_result(self):
+        import copy
+        cfg = copy.copy(self.cfg)
+        cfg.scan_on_start = True
+        cfg.interval_hours = 1
+        scanner = web.Scanner(cfg)
+        scanner.result = None
+        self.assertTrue(scanner._due())
+
     def test_unknown_datastore(self):
         r = web.scan_datastore("nope", self.cfg, web.Progress())
         self.assertEqual(r["status"], web.STATUS_CRITICAL)

@@ -537,6 +537,7 @@ class Scanner:
 
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
+        self._started = time.time()
         # Bumped on every change; the event stream waits on it.
         self.version = 0
         self._changed = threading.Condition()
@@ -599,21 +600,29 @@ class Scanner:
         self._wake.set()
 
     def _due(self) -> bool:
+        """True when a timer scan should start.
+
+        With scan_on_start, a missing or old result is due at once. Without it,
+        the timer counts from the last result or from service start, whichever is
+        later, so nothing scans just because the service started.
+        """
         if self.cfg.interval_hours <= 0:
             return False
         latest = self.latest()
-        if not latest or "finished_epoch" not in latest:
+        has_result = bool(latest and "finished_epoch" in latest)
+        if not has_result and self.cfg.scan_on_start:
             return True
-        return time.time() - latest["finished_epoch"] >= self.cfg.interval_hours * 3600
+        base = latest["finished_epoch"] if has_result else self._started
+        if not self.cfg.scan_on_start:
+            base = max(base, self._started)
+        return time.time() - base >= self.cfg.interval_hours * 3600
 
     def loop(self) -> None:
-        first = True
         while not self._stop.is_set():
             manual = self._wake.is_set()
             self._wake.clear()
-            if manual or (self._due() and (not first or self.cfg.scan_on_start)):
+            if manual or self._due():
                 self.run_once(trigger="manual" if manual else "schedule")
-            first = False
             self._wake.wait(timeout=60)
 
     def run_once(self, trigger: str = "manual") -> Dict[str, Any]:
