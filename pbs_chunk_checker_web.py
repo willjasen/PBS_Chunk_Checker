@@ -654,7 +654,9 @@ document.querySelectorAll('table.sortable').forEach(function(t){
 var btn=document.getElementById('scan');
 if(btn){btn.addEventListener('click',function(){btn.disabled=true;
   fetch('api/scan',{method:'POST'}).then(function(){setTimeout(function(){location.reload()},1500)});});}
-function poll(){fetch('api/progress').then(function(r){return r.json()}).then(function(p){
+function setLive(msg){var s=document.getElementById('live');if(s)s.textContent=msg;}
+function poll(){fetch('api/progress',{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}).then(function(p){
+  setLive('Live: updated '+new Date().toLocaleTimeString());
   var el=document.getElementById('progress');if(!el)return;
   if(p.running){var t='Scanning';if(p.datastore)t+=' '+p.datastore;if(p.group_total)t+=' \\u2014 group '+p.group_index+'/'+p.group_total+' ('+p.group+', '+p.phase+')';
     el.textContent='';var h=document.createElement('div');h.textContent=t;el.appendChild(h);
@@ -666,7 +668,7 @@ function poll(){fetch('api/progress').then(function(r){return r.json()}).then(fu
         ul.appendChild(li);});
       el.appendChild(ul);}
     el.hidden=false;if(btn)btn.disabled=true;window._wasRunning=true;}
-  else{el.hidden=true;if(window._wasRunning){location.reload()}}}).catch(function(){});}
+  else{el.hidden=true;if(window._wasRunning){location.reload()}}}).catch(function(){setLive('Live updates paused: cannot reach the service, retrying');});}
 poll();setInterval(poll,5000);
 """
 
@@ -687,6 +689,7 @@ def render_page(scanner: Scanner) -> str:
         w(f"<button id='scan'{' disabled' if scanner.is_running() else ''}>Scan now</button>")
     w("</div></header>")
     w("<div id='progress' class='card muted' hidden></div>")
+    w("<div id='live' class='muted'></div>")
 
     if not data:
         w("<div class='card'><div class='hero'><span class='badge b-unknown'>unknown</span>"
