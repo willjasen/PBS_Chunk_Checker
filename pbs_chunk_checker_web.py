@@ -692,7 +692,8 @@ function renderProgress(p){
       var ul0=document.createElement('ul');ul0.className='problems';det.appendChild(ul0);
       el.appendChild(det);}
     det.hidden=done.length===0;
-    det.querySelector('summary').textContent='Completed groups: '+done.length;
+    var pctTxt=p.group_total?' of '+p.group_total+' ('+Math.round(done.length*100/p.group_total)+'%)':'';
+    det.querySelector('summary').textContent='Completed groups: '+done.length+pctTxt;
     var ul=det.querySelector('ul');ul.textContent='';
     done.slice().reverse().forEach(function(g){var li=document.createElement('li');
       li.textContent=g.label+': '+g.status+' ('+g.referenced+' referenced'+(g.stale?', stale':'')+(g.missing_chunks?', '+g.missing_chunks+' missing chunks':'')+')';
