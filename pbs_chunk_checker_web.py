@@ -789,7 +789,7 @@ def render_page(scanner: Scanner) -> str:
                     age_txt = fmt_snapshot(g.get("newest_snapshot"), age)
                     w(f"<tr><td data-v='{_STATUS_RANK.get(g['status'], 1)}'>"
                       f"<span class='badge b-{e(g['status'])}'>{e(g['status'])}</span></td>"
-                      f"<td>{e(g['label'])}</td><td class='n'>{g['snapshots']}</td>"
+                      f"<td>{e(g['label'].removeprefix('ns/'))}</td><td class='n'>{g['snapshots']}</td>"
                       f"<td data-v='{age if age is not None else 1e9}'>{e(age_txt)}</td>"
                       f"<td class='n' data-v='{g['referenced_bytes']}'>{e(fmt_bytes(g['referenced_bytes']))}</td>"
                       f"<td class='n' data-v='{g['exclusive_bytes']}'>{e(fmt_bytes(g['exclusive_bytes']))}</td>"
