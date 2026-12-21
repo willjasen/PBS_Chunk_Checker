@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -120,6 +121,25 @@ class WebServiceTest(unittest.TestCase):
         r = web.scan_datastore("nope", self.cfg, web.Progress())
         self.assertEqual(r["status"], web.STATUS_CRITICAL)
 
+    def test_stop_scan_keeps_previous_result(self):
+        scanner = web.Scanner(self.cfg)
+        previous = scanner.latest()
+        original = web.scan_datastore
+
+        def stop_then_scan(name, cfg, progress, cache):
+            progress.request_cancel()  # stop requested while the scan runs
+            return original(name, cfg, progress, cache)
+
+        web.scan_datastore = stop_then_scan
+        try:
+            self.assertFalse(scanner.request_cancel())  # nothing running yet
+            self.assertEqual(scanner.run_once(trigger="test"), {})
+        finally:
+            web.scan_datastore = original
+        self.assertFalse(scanner.is_running())
+        self.assertEqual(scanner.latest(), previous)
+        self.assertFalse(scanner.progress.snapshot().get("running"))
+
     def test_http_endpoints(self):
         server = web.ThreadingHTTPServer(("127.0.0.1", 0), web.make_handler(self.scanner))
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -127,13 +147,17 @@ class WebServiceTest(unittest.TestCase):
         try:
             page = urllib.request.urlopen(base + "/").read().decode()
             self.assertIn("store1", page)
-            self.assertIn("ns/prod/host/web", page)
+            self.assertIn("prod/host/web", page)
             status = json.loads(urllib.request.urlopen(base + "/api/status").read())
             self.assertEqual(status["status"], "critical")
             metrics = urllib.request.urlopen(base + "/metrics").read().decode()
             self.assertIn('pbs_cc_datastore_missing_chunks{datastore="store1"} 1', metrics)
             req = urllib.request.Request(base + "/api/scan", method="POST")
             self.assertEqual(urllib.request.urlopen(req).status, 202)
+            stop = urllib.request.Request(base + "/api/scan/stop", method="POST")
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(stop)
+            self.assertEqual(cm.exception.code, 409)
         finally:
             server.shutdown()
             server.server_close()

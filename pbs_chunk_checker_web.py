@@ -262,6 +262,10 @@ def snapshot_dirs(group_path: Path) -> List[Path]:
         return []
 
 
+class ScanCancelled(Exception):
+    """Raised inside a scan when a stop was requested between backup groups."""
+
+
 class Progress:
     """Thread-safe progress shared between the scanner and the web handlers."""
 
@@ -269,6 +273,17 @@ class Progress:
         self._lock = threading.Lock()
         self._data: Dict[str, Any] = {"running": False}
         self._partial: Optional[Dict[str, Any]] = None
+        self._cancel = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel.set()
+        self.update(cancelling=True)
+
+    def cancel_requested(self) -> bool:
+        return self._cancel.is_set()
+
+    def clear_cancel(self) -> None:
+        self._cancel.clear()
 
     def set_partial(self, result: Optional[Dict[str, Any]]) -> None:
         """The datastore result being built right now (groups so far), for the live page."""
@@ -378,6 +393,8 @@ def scan_datastore(name: str, cfg: Config, progress: Progress,
 
     with futures.ThreadPoolExecutor(max_workers=cfg.threads) as pool:
         for gi, gpath in enumerate(groups):
+            if progress.cancel_requested():
+                raise ScanCancelled()
             loc = pcc._extract_guest_location(ds_path, gpath) or ("", gpath.parent.name, gpath.name)
             ns, btype, bid = loc
             label = (f"ns/{ns}/" if ns else "") + f"{btype}/{bid}"
@@ -555,6 +572,7 @@ class Scanner:
         self._result_lock = threading.Lock()
         self._wake = threading.Event()
         self._stop = threading.Event()
+        self._cancelled_at = 0.0
         self.state_file = Path(cfg.state_dir) / "last_scan.json"
         self.result: Optional[Dict[str, Any]] = self._load()
 
@@ -608,6 +626,13 @@ class Scanner:
         self._wake.set()
         return True
 
+    def request_cancel(self) -> bool:
+        """Ask the running scan to stop after its current backup group. Returns False if none is running."""
+        if not self.is_running():
+            return False
+        self.progress.request_cancel()
+        return True
+
     def stop(self) -> None:
         self._stop.set()
         self._wake.set()
@@ -619,6 +644,8 @@ class Scanner:
         # Count from the last finished scan, or from startup when there is none yet,
         # so a restart never triggers a scan straight away.
         last = latest["finished_epoch"] if latest and "finished_epoch" in latest else self._started
+        # A stopped scan does not count as finished, but it must not make a new one due at once.
+        last = max(last, self._cancelled_at)
         return time.time() - last >= self.cfg.interval_hours * 3600
 
     def loop(self) -> None:
@@ -638,18 +665,34 @@ class Scanner:
             self.progress.reset(running=True, started_at=utc_now_iso(), trigger=trigger,
                                 phase="listing datastores")
             log(f"Scan started ({trigger})")
+            self.progress.clear_cancel()
             names = self.cfg.datastores or pcc.list_datastores()
             ds_results = []
+            cancelled = False
             for i, name in enumerate(names):
+                if self.progress.cancel_requested():
+                    cancelled = True
+                    break
                 self.progress.update(datastore=name, datastore_index=i + 1,
                                      datastore_total=len(names))
                 try:
                     ds_results.append(scan_datastore(name, self.cfg, self.progress, self.group_cache))
+                except ScanCancelled:
+                    cancelled = True
+                    break
                 except Exception as exc:  # keep the service alive on unexpected errors
                     log(f"Scan of datastore {name} failed: {exc!r}")
                     ds_results.append({"name": name, "status": STATUS_CRITICAL,
                                        "problems": [f"Scan failed: {exc}"], "groups": []})
                 log(f"Datastore {name}: {ds_results[-1]['status']}")
+            if cancelled:
+                # Keep the previous saved result; the groups cached so far are reused next time.
+                self._cancelled_at = time.time()
+                self._save_cache()
+                self.progress.set_partial(None)
+                self.progress.reset(running=False)
+                log("Scan stopped on request; the previous result is kept")
+                return {}
             problems = []
             if not names:
                 problems.append("No datastores found (is this a Proxmox Backup Server?).")
@@ -820,11 +863,18 @@ function initSortable(root){
 initSortable(document);
 document.addEventListener('click',function(e){
   var b=e.target.closest?e.target.closest('#scan'):null;
-  if(b&&!b.disabled){b.disabled=true;fetch('api/scan',{method:'POST'});}
+  if(b&&!b.disabled){
+    if(b.dataset.running==='1'){b.disabled=true;b.textContent='Stopping...';fetch('api/scan/stop',{method:'POST'});}
+    else{b.disabled=true;fetch('api/scan',{method:'POST'});}
+  }
 });
 function renderProgress(p){
   lastP=p;
-  var btn=document.getElementById('scan');if(btn)btn.disabled=!!p.running;
+  var btn=document.getElementById('scan');
+  if(btn){
+    if(p.running){btn.dataset.running='1';btn.textContent=p.cancelling?'Stopping...':'Stop scan';btn.disabled=!!p.cancelling;}
+    else{btn.dataset.running='0';btn.textContent='Scan now';btn.disabled=false;}
+  }
   var el=document.getElementById('progress');if(!el)return;
   if(p.running){
     var t='Scanning';if(p.datastore)t+=' '+p.datastore;if(p.group_total)t+=' \\u2014 group '+p.group_index+'/'+p.group_total+' ('+p.group+', '+p.phase+')';
@@ -907,7 +957,8 @@ def render_page(scanner: Scanner) -> str:
     w("<header><div><h1>PBS datastore status</h1>")
     w(f"<div class='muted'>{host} · checker {e(pcc.__version__)} · service {e(__version__)}</div></div><div>")
     if cfg.allow_manual_scan:
-        w(f"<button id='scan'{' disabled' if scanner.is_running() else ''}>Scan now</button>")
+        running = scanner.is_running()
+        w(f"<button id='scan' data-running='{'1' if running else '0'}'>{'Stop scan' if running else 'Scan now'}</button>")
     w("</div></header>")
     w("<div id='progress' class='card muted' hidden></div>")
     w("<div id='live' class='muted'></div>")
@@ -1062,6 +1113,12 @@ def make_handler(scanner: Scanner):
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
+            if path == "/api/scan/stop":
+                if scanner.request_cancel():
+                    self._json(HTTPStatus.ACCEPTED, {"stopping": True})
+                else:
+                    self._json(HTTPStatus.CONFLICT, {"stopping": False, "error": "no scan running"})
+                return
             if path != "/api/scan":
                 self._send(404, "not found\n", "text/plain")
                 return
