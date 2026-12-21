@@ -770,6 +770,7 @@ font-size:12px;text-transform:uppercase;letter-spacing:.04em}
 table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left}
 th{color:var(--muted);font-weight:600;cursor:pointer;user-select:none;white-space:nowrap}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
 td.v-ok{color:#3fb950}td.v-bad{color:#f85149;font-weight:600}
+td.tip{position:relative;cursor:help}td.tip:hover::after{content:attr(data-tip);position:absolute;left:0;top:100%;z-index:10;background:#2d333b;color:#e6edf3;border:1px solid #444c56;border-radius:6px;padding:4px 8px;white-space:nowrap;font-size:12px;pointer-events:none}
 ul.problems{margin:8px 0;padding-left:20px}button{font:inherit;padding:6px 14px;border-radius:8px;
 border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}button:disabled{opacity:.5;cursor:default}
 .bar{height:6px;background:var(--line);border-radius:3px;overflow:hidden;margin-top:4px}.bar>i{display:block;height:100%;background:var(--fg)}
@@ -935,9 +936,9 @@ def render_page(scanner: Scanner) -> str:
                     age_txt, age_full = fmt_snapshot(g.get("newest_snapshot"), age)
                     w(f"<tr><td data-v='{_STATUS_RANK.get(g['status'], 1)}'>"
                       f"<span class='badge b-{e(g['status'])}'>{e(g['status'])}</span></td>"
-                      f"<td title='{e(g['label'].removeprefix('ns/'))}'>{e(g.get('description') or '–')}</td>"
+                      f"<td class='tip' data-tip='{e(g['label'].removeprefix('ns/'))}'>{e(g.get('description') or '–')}</td>"
                       f"<td class='n'>{g['snapshots']}</td>"
-                      f"<td data-v='{age if age is not None else 1e9}' title='{e(age_full)}'>{e(age_txt)}</td>"
+                      f"<td class='tip' data-tip='{e(age_full)}' data-v='{age if age is not None else 1e9}'>{e(age_txt)}</td>"
                       f"<td class='n' data-v='{g['referenced_bytes']}'>{e(fmt_bytes(g['referenced_bytes']))}</td>"
                       f"<td class='n' data-v='{g['exclusive_bytes']}'>{e(fmt_bytes(g['exclusive_bytes']))}</td>"
                       f"<td class='n {'v-ok' if not g['missing_chunks'] else 'v-bad'}'>{g['missing_chunks']}</td>"
