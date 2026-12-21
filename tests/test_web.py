@@ -141,6 +141,20 @@ class WebServiceTest(unittest.TestCase):
         self.assertEqual(web.first_line("\n  \nname here\nmore"), "name here")
         self.assertEqual(web.first_line(None), "")
 
+    def test_event_payload_carries_page_content(self):
+        import json as _json
+        msg = web.sse_message(self.scanner)
+        self.assertTrue(msg.startswith(b"data: "))
+        body = _json.loads(msg[len(b"data: "):].rstrip(b"\n"))
+        self.assertIn("<h2>store1", body)
+        self.assertNotIn("<main>", body)
+
+    def test_bump_increments_version(self):
+        scanner = web.Scanner(self.cfg)
+        before = scanner.version
+        scanner.progress.update(phase="x")
+        self.assertEqual(scanner.version, before + 1)
+
     def test_unknown_datastore(self):
         r = web.scan_datastore("nope", self.cfg, web.Progress())
         self.assertEqual(r["status"], web.STATUS_CRITICAL)

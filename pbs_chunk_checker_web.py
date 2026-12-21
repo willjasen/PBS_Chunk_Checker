@@ -247,17 +247,22 @@ def snapshot_dirs(group_path: Path) -> List[Path]:
 class Progress:
     """Thread-safe progress shared between the scanner and the web handlers."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_change: Optional[Callable[[], None]] = None) -> None:
         self._lock = threading.Lock()
         self._data: Dict[str, Any] = {"running": False}
+        self._on_change = on_change
 
     def update(self, **kw: Any) -> None:
         with self._lock:
             self._data.update(kw)
+        if self._on_change:
+            self._on_change()
 
     def reset(self, **kw: Any) -> None:
         with self._lock:
             self._data = dict(kw)
+        if self._on_change:
+            self._on_change()
 
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
@@ -475,7 +480,10 @@ class Scanner:
 
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
-        self.progress = Progress()
+        # Bumped on every change; the event stream waits on it.
+        self.version = 0
+        self._changed = threading.Condition()
+        self.progress = Progress(on_change=self.bump)
         self._run_lock = threading.Lock()
         self._result_lock = threading.Lock()
         self._wake = threading.Event()
@@ -505,6 +513,12 @@ class Scanner:
     def latest(self) -> Optional[Dict[str, Any]]:
         with self._result_lock:
             return self.result
+
+    def bump(self) -> None:
+        """Signal every open event stream that the page content may have changed."""
+        with self._changed:
+            self.version += 1
+            self._changed.notify_all()
 
     def current(self) -> Optional[Dict[str, Any]]:
         """Partial result while a scan runs, otherwise the latest finished result."""
@@ -562,6 +576,7 @@ class Scanner:
                         "problems": [],
                         "datastores": ds_results + [current_ds],
                     }
+                self.bump()
 
             for i, name in enumerate(names):
                 self.progress.update(datastore=name, datastore_index=i + 1,
@@ -695,23 +710,20 @@ td.ok{color:var(--ok);font-weight:600}td.bad{color:var(--critical);font-weight:6
 """
 
 PAGE_JS = """
-document.querySelectorAll('table.sortable').forEach(function(t){
-  t.querySelectorAll('th').forEach(function(th,i){th.addEventListener('click',function(){
-    var rows=Array.from(t.tBodies[0].rows),asc=th.dataset.dir!=='asc';
-    t.querySelectorAll('th').forEach(function(x){delete x.dataset.dir});th.dataset.dir=asc?'asc':'desc';
-    rows.sort(function(a,b){var x=a.cells[i].dataset.v||a.cells[i].textContent,y=b.cells[i].dataset.v||b.cells[i].textContent;
-      var nx=parseFloat(x),ny=parseFloat(y);var c=(!isNaN(nx)&&!isNaN(ny))?nx-ny:x.localeCompare(y);return asc?c:-c});
-    rows.forEach(function(r){t.tBodies[0].appendChild(r)});});});});
-var btn=document.getElementById('scan');
-if(btn){btn.addEventListener('click',function(){btn.disabled=true;
-  fetch('api/scan',{method:'POST'}).then(function(){setTimeout(function(){location.reload()},1500)});});}
-function poll(){fetch('api/progress').then(function(r){return r.json()}).then(function(p){
-  var el=document.getElementById('progress');if(!el)return;
-  if(p.running){var t='Scanning';if(p.datastore)t+=' '+p.datastore;if(p.group_total)t+=' \\u2014 group '+p.group_index+'/'+p.group_total+' ('+p.group+', '+p.phase+')';
-    el.textContent=t;el.hidden=false;if(btn)btn.disabled=true;window._wasRunning=true;
-    if(!window._reloadT){window._reloadT=setTimeout(function(){location.reload()},10000);}}
-  else{el.hidden=true;if(window._wasRunning){location.reload()}}}).catch(function(){});}
-poll();setInterval(poll,5000);
+function bind(){
+  document.querySelectorAll('table.sortable').forEach(function(t){
+    t.querySelectorAll('th').forEach(function(th,i){th.addEventListener('click',function(){
+      var rows=Array.from(t.tBodies[0].rows),asc=th.dataset.dir!=='asc';
+      t.querySelectorAll('th').forEach(function(x){delete x.dataset.dir});th.dataset.dir=asc?'asc':'desc';
+      rows.sort(function(a,b){var x=a.cells[i].dataset.v||a.cells[i].textContent,y=b.cells[i].dataset.v||b.cells[i].textContent;
+        var nx=parseFloat(x),ny=parseFloat(y);var c=(!isNaN(nx)&&!isNaN(ny))?nx-ny:x.localeCompare(y);return asc?c:-c});
+      rows.forEach(function(r){t.tBodies[0].appendChild(r)});});});});
+  var btn=document.getElementById('scan');
+  if(btn){btn.addEventListener('click',function(){btn.disabled=true;fetch('api/scan',{method:'POST'});});}
+}
+bind();
+var es=new EventSource('api/events');
+es.onmessage=function(ev){document.querySelector('main').innerHTML=JSON.parse(ev.data);bind();};
 """
 
 
@@ -736,6 +748,17 @@ def fmt_snapshot_cell(name: Optional[str], age_h: Optional[float]) -> str:
     return html.escape(when) + (f"<div class='muted'>{html.escape(ago)}</div>" if ago else "")
 
 
+def fmt_timestamp(iso: Optional[str]) -> str:
+    """'2026-12-21T20:13:19+00:00' -> '21 Dec 2026, 20:13 UTC' (falls back to the input)."""
+    if not iso:
+        return "–"
+    try:
+        dt = datetime.fromisoformat(iso).astimezone(timezone.utc)
+    except ValueError:
+        return iso
+    return dt.strftime("%d %b %Y, %H:%M UTC")
+
+
 def render_page(scanner: Scanner) -> str:
     e = html.escape
     data = scanner.current()
@@ -751,7 +774,14 @@ def render_page(scanner: Scanner) -> str:
     if cfg.allow_manual_scan:
         w(f"<button id='scan'{' disabled' if scanner.is_running() else ''}>Scan now</button>")
     w("</div></header>")
-    w("<div id='progress' class='card muted' hidden></div>")
+    prog = scanner.progress.snapshot()
+    prog_text = ""
+    if prog.get("running"):
+        prog_text = f"Scanning {prog.get('datastore', '')}"
+        if prog.get("group_total"):
+            prog_text += (f" — group {prog.get('group_index')}/{prog.get('group_total')} "
+                          f"({display_label(str(prog.get('group', '')))}, {prog.get('phase', '')})")
+    w(f"<div id='progress' class='card muted'{'' if prog_text else ' hidden'}>{e(prog_text)}</div>")
 
     if not data:
         w("<div class='card'><div class='hero'><span class='badge b-unknown'>unknown</span>"
@@ -761,10 +791,10 @@ def render_page(scanner: Scanner) -> str:
         st = data["status"]
         w(f"<div class='card'><div class='hero'><span class='badge b-{e(st)}'>{e(st)}</span><div>")
         if scanner.is_running():
-            w(f"<b>Scan in progress</b><div class='muted'>Started {e(data.get('started_at', ''))}; "
+            w(f"<b>Scan in progress</b><div class='muted'>Started {e(fmt_timestamp(data.get('started_at')))}; "
               "each backup group appears here as soon as it is done")
         else:
-            w(f"<b>Overall status</b><div class='muted'>Last scan finished {e(data['finished_at'])} "
+            w(f"<b>Overall status</b><div class='muted'>Last scan finished {e(fmt_timestamp(data['finished_at']))} "
               f"(took {e(fmt_duration(data.get('duration_seconds')))}, {e(data.get('trigger', ''))})")
         if cfg.interval_hours > 0:
             w(f" · scans every {cfg.interval_hours:g} h")
@@ -836,6 +866,17 @@ def render_page(scanner: Scanner) -> str:
     return "".join(out)
 
 
+def render_main(scanner: Scanner) -> str:
+    """The contents of <main>, which is what the event stream sends to the page."""
+    page = render_page(scanner)
+    return page.split("<main>", 1)[1].rsplit("</main>", 1)[0]
+
+
+def sse_message(scanner: Scanner) -> bytes:
+    """One server-sent event carrying the new page content as a JSON string."""
+    return f"data: {json.dumps(render_main(scanner))}\n\n".encode("utf-8")
+
+
 # =============================================================================
 # HTTP server
 # =============================================================================
@@ -862,6 +903,29 @@ def make_handler(scanner: Scanner):
         def _json(self, code: int, obj: Any) -> None:
             self._send(code, json.dumps(obj, indent=1), "application/json")
 
+        def _events(self) -> None:
+            """Keep the connection open and push the page content whenever it changes."""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            last = -1
+            try:
+                while True:
+                    with scanner._changed:
+                        if scanner.version == last:
+                            scanner._changed.wait(timeout=15)
+                    if scanner.version == last:
+                        self.wfile.write(b": keepalive\n\n")
+                    else:
+                        last = scanner.version
+                        self.wfile.write(sse_message(scanner))
+                        time.sleep(0.5)  # coalesce bursts of progress updates
+                    self.wfile.flush()
+            except OSError:
+                return  # the browser went away
+
         def do_HEAD(self) -> None:
             self.do_GET()
 
@@ -872,6 +936,8 @@ def make_handler(scanner: Scanner):
             elif path == "/api/status":
                 data = scanner.current()
                 self._json(200, data if data else {"status": STATUS_UNKNOWN, "datastores": []})
+            elif path == "/api/events":
+                self._events()
             elif path == "/api/progress":
                 self._json(200, scanner.progress.snapshot())
             elif path == "/metrics":
