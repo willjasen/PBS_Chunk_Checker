@@ -1156,12 +1156,15 @@ def render_page(scanner: Scanner) -> str:
                 ("Unreadable indexes", t.get("index_errors", "–")),
                 ("Stale groups", t.get("stale_groups", "–")),
             ]
-            w("<div class='tiles'>")
-            for lab, val in tiles:
-                w(f"<div class='tile'><b>{e(str(val))}</b><span>{e(lab)}</span></div>")
+            # The disk box comes first and is always shown; the other boxes only once
+            # this datastore's first scan has completed.
             disk = d.get("disk") or live_disk(scanner, d["name"])
+            w("<div class='tiles'>")
             if disk:
-                w(f"<div class='tiles'>{disk_tile(disk)}</div>")
+                w(disk_tile(disk))
+            if d.get("finished_at"):
+                for lab, val in tiles:
+                    w(f"<div class='tile'><b>{e(str(val))}</b><span>{e(lab)}</span></div>")
             w("</div>")
             groups = d.get("groups", [])
             if groups:
