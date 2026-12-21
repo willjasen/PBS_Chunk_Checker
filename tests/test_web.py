@@ -155,6 +155,15 @@ class WebServiceTest(unittest.TestCase):
         scanner.progress.update(phase="x")
         self.assertEqual(scanner.version, before + 1)
 
+    def test_unchanged_index_files_are_not_inspected_again(self):
+        first = web.scan_datastore("store1", self.cfg, web.Progress())
+        second = web.scan_datastore("store1", self.cfg, web.Progress())
+        t1, t2 = first["totals"], second["totals"]
+        self.assertEqual(t1["unique_bytes"], t2["unique_bytes"])
+        self.assertEqual(t2["index_errors"], t1["index_errors"])
+        # every readable index file came from the cache on the second scan
+        self.assertEqual(t2["index_cached"], t2["index_files"] - t2["index_errors"])
+
     def test_unknown_datastore(self):
         r = web.scan_datastore("nope", self.cfg, web.Progress())
         self.assertEqual(r["status"], web.STATUS_CRITICAL)

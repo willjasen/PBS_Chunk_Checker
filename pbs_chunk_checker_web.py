@@ -187,6 +187,34 @@ def inspect_index(index_file: str) -> Tuple[Set[str], Optional[str]]:
 
 
 _GROUP_COMMENTS: Dict[Tuple[str, str], Dict[Tuple[str, str], str]] = {}
+# index file path -> (mtime_ns, size, digests). PBS index files are written once and
+# not changed afterwards, so an unchanged file is never inspected twice.
+_INDEX_CACHE: Dict[str, Tuple[int, int, Set[str]]] = {}
+
+
+def inspect_indexes_cached(
+    pool: futures.ThreadPoolExecutor, index_files: List[str]
+) -> Dict[str, Tuple[Set[str], Optional[str], bool]]:
+    """Return {path: (digests, error, from_cache)} for the given index files."""
+    out: Dict[str, Tuple[Set[str], Optional[str], bool]] = {}
+    todo: List[Tuple[str, int, int]] = []
+    for f in index_files:
+        try:
+            st = os.stat(f)
+        except OSError as exc:
+            out[f] = (set(), str(exc), False)
+            continue
+        hit = _INDEX_CACHE.get(f)
+        if hit and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+            out[f] = (hit[2], None, True)
+        else:
+            todo.append((f, st.st_mtime_ns, st.st_size))
+    results = pool.map(inspect_index, [t[0] for t in todo])
+    for (f, mtime_ns, size), (digests, err) in zip(todo, results):
+        out[f] = (digests, err, False)
+        if err is None:
+            _INDEX_CACHE[f] = (mtime_ns, size, digests)
+    return out
 
 
 def first_line(text: Any) -> str:
@@ -317,7 +345,7 @@ def scan_datastore(
     chunk_map: Dict[bytes, int] = {}
     missing_set: Set[bytes] = set()
     totals = {"index_files": 0, "snapshots": 0, "references": 0, "logical_bytes": 0,
-              "index_errors": 0}
+              "index_errors": 0, "index_cached": 0}
     missing_examples: List[str] = []
     error_examples: List[str] = []
     now = time.time()
@@ -356,7 +384,11 @@ def scan_datastore(
 
             digest_counter: Dict[str, int] = {}
             g_errors = 0
-            for (digests, err), fpath in zip(pool.map(inspect_index, index_files), index_files):
+            inspected = inspect_indexes_cached(pool, index_files)
+            for fpath in index_files:
+                digests, err, from_cache = inspected[fpath]
+                if from_cache:
+                    totals["index_cached"] += 1
                 if err:
                     g_errors += 1
                     if len(error_examples) < 20:
@@ -733,19 +765,22 @@ def display_label(label: str) -> str:
 
 
 def fmt_snapshot_cell(name: Optional[str], age_h: Optional[float]) -> str:
-    """Readable newest-snapshot cell: UTC date, then how long ago."""
+    """Relative age ("3 hours ago"); the full UTC time shows on hover."""
     if not name:
         return "<span class='muted'>none</span>"
     ts = snapshot_epoch(name)
-    when = datetime.fromtimestamp(ts, timezone.utc).strftime("%d %b %Y %H:%M UTC") if ts else name
+    when = datetime.fromtimestamp(ts, timezone.utc).strftime("%b %d, %Y %H:%M UTC") if ts else name
     if age_h is None:
-        ago = ""
+        ago = "unknown"
+    elif age_h < 1:
+        ago = "less than an hour ago"
     elif age_h < 48:
-        ago = f"{age_h:.0f} h ago"
+        hours = round(age_h)
+        ago = f"{hours} hour{'s' if hours != 1 else ''} ago"
     else:
         days = round(age_h / 24)
-        ago = f"{days} day{'s' if days != 1 else ''} ago"
-    return html.escape(when) + (f"<div class='muted'>{html.escape(ago)}</div>" if ago else "")
+        ago = f"{days} days ago"
+    return f"<span title='{html.escape(when)}'>{html.escape(ago)}</span>"
 
 
 def fmt_timestamp(iso: Optional[str]) -> str:
