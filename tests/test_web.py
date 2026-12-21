@@ -144,7 +144,7 @@ class WebServiceTest(unittest.TestCase):
         try:
             page = urllib.request.urlopen(base + "/").read().decode()
             self.assertIn("store1", page)
-            self.assertIn("ns/prod/host/web", page)
+            self.assertIn("prod/host/web", page)
             status = json.loads(urllib.request.urlopen(base + "/api/status").read())
             self.assertEqual(status["status"], "critical")
             metrics = urllib.request.urlopen(base + "/metrics").read().decode()

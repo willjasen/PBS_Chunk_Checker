@@ -292,6 +292,7 @@ def scan_datastore(
             loc = pcc._extract_guest_location(ds_path, gpath) or ("", gpath.parent.name, gpath.name)
             ns, btype, bid = loc
             label = (f"ns/{ns}/" if ns else "") + f"{btype}/{bid}"
+            description = pcc.get_guest_comment_for_path(name, ds_path, gpath, simplify=False) or ""
             progress.update(datastore=name, group=label, group_index=gi + 1,
                             group_total=len(groups), phase="indexes")
 
@@ -349,13 +350,14 @@ def scan_datastore(
             stale = age_h is None or age_h > cfg.stale_hours
             if g_missing:
                 g_status = STATUS_CRITICAL
-            elif g_errors or stale:
+            elif g_errors:
                 g_status = STATUS_WARNING
             else:
                 g_status = STATUS_OK
 
             result["groups"].append({
                 "label": label,
+                "description": description,
                 "namespace": ns,
                 "type": btype,
                 "id": bid,
@@ -412,11 +414,6 @@ def scan_datastore(
     if totals["index_errors"]:
         statuses.append(STATUS_WARNING)
         result["problems"].append(f"{totals['index_errors']} index file(s) could not be read.")
-    if totals["stale_groups"]:
-        statuses.append(STATUS_WARNING)
-        result["problems"].append(
-            f"{totals['stale_groups']} backup group(s) have no snapshot newer than "
-            f"{cfg.stale_hours:g} hours.")
     if not groups:
         statuses.append(STATUS_WARNING)
         result["problems"].append("No backup groups found.")
@@ -655,6 +652,7 @@ ul.problems{margin:8px 0;padding-left:20px}button{font:inherit;padding:6px 14px;
 border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}button:disabled{opacity:.5;cursor:default}
 .bar{height:6px;background:var(--line);border-radius:3px;overflow:hidden;margin-top:4px}.bar>i{display:block;height:100%;background:var(--fg)}
 details summary{cursor:pointer;color:var(--muted);margin-top:8px}code{font-size:12px}
+td.ok{color:var(--ok);font-weight:600}td.bad{color:var(--critical);font-weight:600}
 """
 
 PAGE_JS = """
@@ -676,6 +674,27 @@ function poll(){fetch('api/progress').then(function(r){return r.json()}).then(fu
   else{el.hidden=true;if(window._wasRunning){location.reload()}}}).catch(function(){});}
 poll();setInterval(poll,5000);
 """
+
+
+def display_label(label: str) -> str:
+    """Drop the 'ns' markers from a group label: ns/a/ns/b/vm/100 -> a/b/vm/100."""
+    return "/".join(part for part in label.split("/") if part != "ns")
+
+
+def fmt_snapshot_cell(name: Optional[str], age_h: Optional[float]) -> str:
+    """Readable newest-snapshot cell: UTC date, then how long ago."""
+    if not name:
+        return "<span class='muted'>none</span>"
+    ts = snapshot_epoch(name)
+    when = datetime.fromtimestamp(ts, timezone.utc).strftime("%d %b %Y %H:%M UTC") if ts else name
+    if age_h is None:
+        ago = ""
+    elif age_h < 48:
+        ago = f"{age_h:.0f} h ago"
+    else:
+        days = round(age_h / 24)
+        ago = f"{days} day{'s' if days != 1 else ''} ago"
+    return html.escape(when) + (f"<div class='muted'>{html.escape(ago)}</div>" if ago else "")
 
 
 def render_page(scanner: Scanner) -> str:
@@ -747,20 +766,22 @@ def render_page(scanner: Scanner) -> str:
             w("</div>")
             groups = d.get("groups", [])
             if groups:
-                w("<table class='sortable'><thead><tr><th>Status</th><th>Backup group</th>"
+                w("<table class='sortable'><thead><tr><th>Status</th><th>Backup group</th><th>Name</th>"
                   "<th class='n'>Snapshots</th><th>Newest snapshot</th>"
                   "<th class='n'>Referenced</th><th class='n'>Only this group</th>"
                   "<th class='n'>Missing</th><th class='n'>Index errors</th></tr></thead><tbody>")
                 for g in sorted(groups, key=lambda x: -x["referenced_bytes"]):
                     age = g.get("newest_age_hours")
-                    age_txt = f"{g['newest_snapshot']} ({age:g} h ago)" if g.get("newest_snapshot") else "none"
+                    age_html = fmt_snapshot_cell(g.get("newest_snapshot"), age)
                     w(f"<tr><td data-v='{_STATUS_RANK.get(g['status'], 1)}'>"
                       f"<span class='badge b-{e(g['status'])}'>{e(g['status'])}</span></td>"
-                      f"<td>{e(g['label'])}</td><td class='n'>{g['snapshots']}</td>"
-                      f"<td data-v='{age if age is not None else 1e9}'>{e(age_txt)}</td>"
+                      f"<td>{e(display_label(g['label']))}</td><td>{e(g.get('description', ''))}</td>"
+                      f"<td class='n'>{g['snapshots']}</td>"
+                      f"<td data-v='{age if age is not None else 1e9}'>{age_html}</td>"
                       f"<td class='n' data-v='{g['referenced_bytes']}'>{e(fmt_bytes(g['referenced_bytes']))}</td>"
                       f"<td class='n' data-v='{g['exclusive_bytes']}'>{e(fmt_bytes(g['exclusive_bytes']))}</td>"
-                      f"<td class='n'>{g['missing_chunks']}</td><td class='n'>{g['index_errors']}</td></tr>")
+                      f"<td class='n {'ok' if not g['missing_chunks'] else 'bad'}'>{g['missing_chunks']}</td>"
+                      f"<td class='n {'ok' if not g['index_errors'] else 'bad'}'>{g['index_errors']}</td></tr>")
                 w("</tbody></table>")
             for key, title in (("missing_examples", "Missing chunk files (first 20)"),
                                ("error_examples", "Unreadable index files (first 20)")):
