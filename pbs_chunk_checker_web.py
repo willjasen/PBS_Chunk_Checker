@@ -874,7 +874,8 @@ def live_view(data: Optional[Dict[str, Any]], partial: Dict[str, Any]) -> Dict[s
     base = dict(data) if data else {"status": STATUS_UNKNOWN, "problems": [], "datastores": []}
     base["live"] = True
     old = next((d for d in base.get("datastores", []) if d.get("name") == partial.get("name")), None)
-    new_groups = [dict(g) for g in partial.get("groups", [])]
+    # Exclusive sizes need the whole datastore, so they stay blank until the scan finishes.
+    new_groups = [dict(g, exclusive_bytes=None) for g in partial.get("groups", [])]
     if old:
         done = {g["label"] for g in new_groups}
         kept = [g for g in old.get("groups", []) if g.get("label") not in done]
