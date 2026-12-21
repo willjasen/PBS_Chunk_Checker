@@ -27,6 +27,7 @@ import concurrent.futures as futures
 import html
 import json
 import os
+import pickle
 import shutil
 import signal
 import subprocess
@@ -546,13 +547,33 @@ class Scanner:
         self.cfg = cfg
         self.progress = Progress()
         # Per-group results from the last scan, reused while a group's index files are unchanged.
-        self.group_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self.cache_file = Path(cfg.state_dir) / "group_cache.pickle"
+        self.group_cache: Dict[Tuple[str, str], Dict[str, Any]] = self._load_cache()
         self._run_lock = threading.Lock()
         self._result_lock = threading.Lock()
         self._wake = threading.Event()
         self._stop = threading.Event()
         self.state_file = Path(cfg.state_dir) / "last_scan.json"
         self.result: Optional[Dict[str, Any]] = self._load()
+
+    def _load_cache(self) -> Dict[Tuple[str, str], Dict[str, Any]]:
+        """Per-group results from the last scan, so a restart does not force a full re-read."""
+        try:
+            with self.cache_file.open("rb") as fh:
+                data = pickle.load(fh)
+            return data if isinstance(data, dict) else {}
+        except (OSError, pickle.PickleError, EOFError, AttributeError, ValueError):
+            return {}
+
+    def _save_cache(self) -> None:
+        try:
+            self.cache_file.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=str(self.cache_file.parent), prefix=".group_cache.")
+            with os.fdopen(fd, "wb") as fh:
+                pickle.dump(self.group_cache, fh, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp, self.cache_file)
+        except OSError as exc:
+            log(f"Could not save group cache: {exc}")
 
     def _load(self) -> Optional[Dict[str, Any]]:
         try:
@@ -645,6 +666,7 @@ class Scanner:
             with self._result_lock:
                 self.result = data
             self._save(data)
+            self._save_cache()
             self.progress.set_partial(None)
             self.progress.reset(running=False)
             log(f"Scan finished: {overall} in {data['duration_seconds']}s")
