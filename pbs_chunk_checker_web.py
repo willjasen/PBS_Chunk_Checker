@@ -845,12 +845,20 @@ if(window.EventSource){
 
 
 def live_view(data: Optional[Dict[str, Any]], partial: Dict[str, Any]) -> Dict[str, Any]:
-    """The last saved result with the datastore being scanned shown group by group so far."""
+    """The last saved result with groups re-scanned so far shown with their new values.
+
+    Groups not yet re-scanned keep their last values, and the last totals stay visible,
+    so nothing disappears while a scan runs."""
     base = dict(data) if data else {"status": STATUS_UNKNOWN, "problems": [], "datastores": []}
     base["live"] = True
-    rows = dict(partial, status=STATUS_UNKNOWN, problems=[], totals={}, live=True)
-    # Dedup totals and exclusive sizes need the whole datastore; leave them blank until it finishes.
-    rows["groups"] = [dict(g, exclusive_bytes=None) for g in partial.get("groups", [])]
+    old = next((d for d in base.get("datastores", []) if d.get("name") == partial.get("name")), None)
+    new_groups = [dict(g) for g in partial.get("groups", [])]
+    if old:
+        done = {g["label"] for g in new_groups}
+        kept = [g for g in old.get("groups", []) if g.get("label") not in done]
+        rows = dict(old, groups=new_groups + kept, live=True)
+    else:
+        rows = dict(partial, status=STATUS_UNKNOWN, problems=[], totals={}, live=True, groups=new_groups)
     base["datastores"] = [d for d in base.get("datastores", []) if d.get("name") != partial.get("name")] + [rows]
     return base
 
