@@ -170,6 +170,32 @@ class WebServiceTest(unittest.TestCase):
         # every readable index file came from the cache on the second scan
         self.assertEqual(t2["index_cached"], t2["index_files"] - t2["index_errors"])
 
+    def test_index_cache_survives_restart(self):
+        saved = dict(web._INDEX_CACHE)
+        self.assertTrue(saved)
+        path = Path(self.cfg.state_dir) / "index_cache.json.gz"
+        web.save_index_cache(path)
+        web._INDEX_CACHE.clear()
+        web.load_index_cache(path)
+        self.assertEqual(set(web._INDEX_CACHE), set(saved))
+        for f, (mt, sz, d) in saved.items():
+            self.assertEqual(web._INDEX_CACHE[f], (mt, sz, d))
+
+    def test_second_scan_keeps_all_groups(self):
+        scanner = web.Scanner(self.cfg)
+        first = scanner.run_once(trigger="test")
+        seen = []
+        orig = scanner.bump
+        scanner.bump = lambda: (seen.append(scanner.partial), orig())
+        second = scanner.run_once(trigger="test")
+        scanner.bump = orig
+        self.assertEqual(len(second["datastores"][0]["groups"]), len(first["datastores"][0]["groups"]))
+        # while the rescan ran, the page never had fewer groups than the saved result
+        for partial in seen:
+            if partial:
+                self.assertGreaterEqual(len(partial["datastores"][0]["groups"]),
+                                        len(first["datastores"][0]["groups"]))
+
     def test_unknown_datastore(self):
         r = web.scan_datastore("nope", self.cfg, web.Progress())
         self.assertEqual(r["status"], web.STATUS_CRITICAL)

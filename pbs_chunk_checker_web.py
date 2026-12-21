@@ -24,6 +24,7 @@ __version__ = "0.1.0"
 
 import argparse
 import concurrent.futures as futures
+import gzip
 import html
 import json
 import os
@@ -191,6 +192,29 @@ _GROUP_COMMENTS: Dict[Tuple[str, str], Dict[Tuple[str, str], str]] = {}
 # index file path -> (mtime_ns, size, digests). PBS index files are written once and
 # not changed afterwards, so an unchanged file is never inspected twice.
 _INDEX_CACHE: Dict[str, Tuple[int, int, Set[str]]] = {}
+
+
+def load_index_cache(path: Path) -> None:
+    """Load the saved index cache, so a restart does not inspect every file again."""
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return
+    for f, (mtime_ns, size, digests) in data.items():
+        _INDEX_CACHE[f] = (int(mtime_ns), int(size), set(digests))
+
+
+def save_index_cache(path: Path) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {f: [mt, sz, sorted(d)] for f, (mt, sz, d) in list(_INDEX_CACHE.items())}
+        with gzip.open(tmp, "wt", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+        os.replace(tmp, path)
+    except OSError as exc:
+        log(f"Could not save the index cache: {exc}")
 
 
 def inspect_indexes_cached(
@@ -523,6 +547,8 @@ class Scanner:
         self._stop = threading.Event()
         self.state_file = Path(cfg.state_dir) / "last_scan.json"
         self.result: Optional[Dict[str, Any]] = self._load()
+        self.index_cache_file = Path(cfg.state_dir) / "index_cache.json.gz"
+        load_index_cache(self.index_cache_file)
         # Result of the scan in progress, updated after every backup group.
         self.partial: Optional[Dict[str, Any]] = None
 
@@ -598,16 +624,32 @@ class Scanner:
             log(f"Scan started ({trigger})")
             names = self.cfg.datastores or pcc.list_datastores()
             ds_results: List[Dict[str, Any]] = []
+            # Results from the last complete scan stay on the page until each
+            # group is scanned again, so a scan never blanks out saved data.
+            prev_map = {d["name"]: d for d in (self.result or {}).get("datastores", [])}
 
             def publish(current_ds: Dict[str, Any]) -> None:
                 with self._result_lock:
+                    base = prev_map.get(current_ds["name"])
+                    merged = dict(current_ds)
+                    if base:
+                        done = {g["label"] for g in current_ds.get("groups", [])}
+                        merged["groups"] = current_ds.get("groups", []) + [
+                            g for g in base.get("groups", []) if g["label"] not in done]
+                        for key in ("totals", "disk", "path"):
+                            if key not in merged and key in base:
+                                merged[key] = base[key]
+                        merged["status"] = base.get("status", STATUS_UNKNOWN)
+                    finished = {d["name"] for d in ds_results}
+                    rest = [prev_map[n] for n in names
+                            if n not in finished and n != current_ds["name"] and n in prev_map]
                     self.partial = {
                         "status": STATUS_UNKNOWN,
                         "trigger": trigger,
                         "started_at": datetime.fromtimestamp(started, timezone.utc)
                         .replace(microsecond=0).isoformat(),
                         "problems": [],
-                        "datastores": ds_results + [current_ds],
+                        "datastores": ds_results + [merged] + rest,
                     }
                 self.bump()
 
@@ -639,6 +681,7 @@ class Scanner:
                 "problems": problems,
                 "datastores": ds_results,
             }
+            save_index_cache(self.index_cache_file)
             with self._result_lock:
                 self.result = data
                 self.partial = None
