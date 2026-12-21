@@ -1066,11 +1066,24 @@ def live_disk(scanner: Scanner, name: str) -> Optional[Dict[str, Any]]:
             "used_pct": round(du.used / du.total * 100.0, 2) if du.total else 0.0}
 
 
+def disk_color(pct: float) -> str:
+    """Green at 0%, yellow at 50%, red at 100% (the fill colour of the disk-used bar)."""
+    stops = [(0.0, (34, 197, 94)), (50.0, (234, 179, 8)), (100.0, (239, 68, 68))]
+    pct = max(0.0, min(100.0, pct))
+    for (p0, c0), (p1, c1) in zip(stops, stops[1:]):
+        if pct <= p1:
+            f = (pct - p0) / (p1 - p0)
+            r, g, b = (round(a + (b_ - a) * f) for a, b_ in zip(c0, c1))
+            return f"rgb({r},{g},{b})"
+    return "rgb(239,68,68)"
+
+
 def disk_tile(disk: Dict[str, Any]) -> str:
     e = html.escape
-    return (f"<div class='tile'><b>{disk['used_pct']}%</b><span>Disk used · "
+    pct = min(100, disk['used_pct'])
+    return (f"<div class='tile'><b style='color:{disk_color(pct)}'>{disk['used_pct']}%</b><span>Disk used · "
             f"{e(fmt_bytes(disk['used']))} of {e(fmt_bytes(disk['total']))}</span>"
-            f"<div class='bar'><i style='width:{min(100, disk['used_pct'])}%'></i></div></div>")
+            f"<div class='bar'><i style='width:{pct}%;background:{disk_color(pct)}'></i></div></div>")
 
 
 def ds_scan_button(scanner: Scanner, name: str) -> str:
