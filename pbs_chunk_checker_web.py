@@ -664,6 +664,7 @@ font-size:12px;text-transform:uppercase;letter-spacing:.04em}
 .tile span{color:var(--muted);font-size:12px}
 table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left}
 th{color:var(--muted);font-weight:600;cursor:pointer;user-select:none;white-space:nowrap}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+td.v-ok{color:#3fb950}td.v-bad{color:#f85149;font-weight:600}
 ul.problems{margin:8px 0;padding-left:20px}button{font:inherit;padding:6px 14px;border-radius:8px;
 border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}button:disabled{opacity:.5;cursor:default}
 .bar{height:6px;background:var(--line);border-radius:3px;overflow:hidden;margin-top:4px}.bar>i{display:block;height:100%;background:var(--fg)}
@@ -813,7 +814,8 @@ def render_page(scanner: Scanner) -> str:
                       f"<td data-v='{age if age is not None else 1e9}'>{e(age_txt)}</td>"
                       f"<td class='n' data-v='{g['referenced_bytes']}'>{e(fmt_bytes(g['referenced_bytes']))}</td>"
                       f"<td class='n' data-v='{g['exclusive_bytes']}'>{e(fmt_bytes(g['exclusive_bytes']))}</td>"
-                      f"<td class='n'>{g['missing_chunks']}</td><td class='n'>{g['index_errors']}</td></tr>")
+                      f"<td class='n {'v-ok' if not g['missing_chunks'] else 'v-bad'}'>{g['missing_chunks']}</td>"
+                      f"<td class='n {'v-ok' if not g['index_errors'] else 'v-bad'}'>{g['index_errors']}</td></tr>")
                 w("</tbody></table>")
             for key, title in (("missing_examples", "Missing chunk files (first 20)"),
                                ("error_examples", "Unreadable index files (first 20)")):
