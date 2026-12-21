@@ -44,7 +44,7 @@ from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import pbs_chunk_checker as pcc
 
@@ -274,6 +274,7 @@ class Progress:
         self._data: Dict[str, Any] = {"running": False}
         self._partial: Optional[Dict[str, Any]] = None
         self._cancel = threading.Event()
+        self.group_saved: Optional[Callable[[], None]] = None
 
     def request_cancel(self) -> None:
         self._cancel.set()
@@ -436,6 +437,8 @@ def scan_datastore(name: str, cfg: Config, progress: Progress,
                 for n, ((digests, err), fpath) in enumerate(
                         zip(pool.map(inspect_index, index_files), index_files), 1):
                     progress.update(index_done=n, index_total=len(index_files))
+                    if progress.cancel_requested():
+                        raise ScanCancelled()
                     if err:
                         g_errors += 1
                         if len(error_examples) < 20:
@@ -463,6 +466,10 @@ def scan_datastore(name: str, cfg: Config, progress: Progress,
                                   if key.hex() not in to_stat_set)
                 stat_futs = {pool.submit(stat_digest, d): d for d in to_stat}
                 for k, fut in enumerate(futures.as_completed(stat_futs), 1):
+                    if progress.cancel_requested():
+                        for pending in stat_futs:
+                            pending.cancel()
+                        raise ScanCancelled()
                     d = stat_futs[fut]
                     stat_map[d] = fut.result()
                     size_so_far += stat_map[d][0]
@@ -492,6 +499,8 @@ def scan_datastore(name: str, cfg: Config, progress: Progress,
                     sizes[d] = (packed >> OWNER_BITS, bytes.fromhex(d) in missing_set)
                 group_cache[(name, label)] = {"sig": stamp_sig, "counter": digest_counter,
                                               "errors": g_errors, "sizes": sizes}
+                if progress.group_saved is not None:
+                    progress.group_saved()
 
             age_h = (now - newest_ts) / 3600.0 if newest_ts else None
             stale = age_h is None or age_h > cfg.stale_hours
@@ -584,6 +593,7 @@ class Scanner:
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
         self.progress = Progress()
+        self.progress.group_saved = self._save_cache
         # Per-group results from the last scan, reused while a group's index files are unchanged.
         self.cache_file = Path(cfg.state_dir) / "group_cache.pickle"
         self.group_cache: Dict[Tuple[str, str], Dict[str, Any]] = self._load_cache()

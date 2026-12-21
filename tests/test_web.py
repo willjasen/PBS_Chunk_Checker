@@ -172,6 +172,27 @@ class WebServiceTest(unittest.TestCase):
         self.assertIn("resicom-ds1", page)
         self.assertIn("Not scanned yet.", page)
 
+    def test_stop_keeps_finished_groups_cached(self):
+        fresh = tempfile.mkdtemp()
+        cfg = web.parse_args(["--state-dir", fresh, "--port", "0", "--threads", "4"])
+        scanner = web.Scanner(cfg)
+        original_update = web.Progress.update
+
+        def stop_in_second_group(progress, **kw):
+            # Ask for a stop once the second group starts reading its index files.
+            if kw.get("group_index") == 2 and kw.get("phase") == "indexes":
+                progress.request_cancel()
+            return original_update(progress, **kw)
+
+        web.Progress.update = stop_in_second_group
+        try:
+            self.assertEqual(scanner.run_once(trigger="test"), {})
+        finally:
+            web.Progress.update = original_update
+        cache = web.Scanner(cfg).group_cache
+        self.assertTrue(cache, "finished group was not cached")
+        self.assertIsNone(web.Scanner(cfg).latest())
+
     def test_http_endpoints(self):
         server = web.ThreadingHTTPServer(("127.0.0.1", 0), web.make_handler(self.scanner))
         threading.Thread(target=server.serve_forever, daemon=True).start()
