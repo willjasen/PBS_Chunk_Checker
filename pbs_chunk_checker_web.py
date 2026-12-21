@@ -220,6 +220,18 @@ class Progress:
         with self._lock:
             self._data = dict(kw)
 
+    def add_completed(self, group: Dict[str, Any]) -> None:
+        """Record a finished backup group so the web page can show it live."""
+        entry = {
+            "label": group["label"],
+            "status": group["status"],
+            "referenced": fmt_bytes(group.get("referenced_bytes")),
+            "stale": group.get("stale", False),
+            "missing_chunks": group.get("missing_chunks", 0),
+        }
+        with self._lock:
+            self._data.setdefault("completed", []).append(entry)
+
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
             return dict(self._data)
@@ -232,6 +244,7 @@ OWNER_MASK = (1 << OWNER_BITS) - 1
 def scan_datastore(name: str, cfg: Config, progress: Progress) -> Dict[str, Any]:
     """Scan one datastore and return its result dictionary."""
     started = time.time()
+    progress.update(completed=[])
     result: Dict[str, Any] = {
         "name": name,
         "started_at": utc_now_iso(),
@@ -368,6 +381,7 @@ def scan_datastore(name: str, cfg: Config, progress: Progress) -> Dict[str, Any]
                 "missing_chunks": g_missing,
                 "status": g_status,
             })
+            progress.add_completed(result["groups"][-1])
             totals["index_files"] += len(index_files)
             totals["snapshots"] += len(snaps)
             totals["references"] += refs
@@ -643,7 +657,15 @@ if(btn){btn.addEventListener('click',function(){btn.disabled=true;
 function poll(){fetch('api/progress').then(function(r){return r.json()}).then(function(p){
   var el=document.getElementById('progress');if(!el)return;
   if(p.running){var t='Scanning';if(p.datastore)t+=' '+p.datastore;if(p.group_total)t+=' \\u2014 group '+p.group_index+'/'+p.group_total+' ('+p.group+', '+p.phase+')';
-    el.textContent=t;el.hidden=false;if(btn)btn.disabled=true;window._wasRunning=true;}
+    el.textContent='';var h=document.createElement('div');h.textContent=t;el.appendChild(h);
+    var done=p.completed||[];
+    if(done.length){var h2=document.createElement('div');h2.textContent='Completed groups: '+done.length;el.appendChild(h2);
+      var ul=document.createElement('ul');ul.className='problems';
+      done.slice().reverse().forEach(function(g){var li=document.createElement('li');
+        li.textContent=g.label+': '+g.status+' ('+g.referenced+' referenced'+(g.stale?', stale':'')+(g.missing_chunks?', '+g.missing_chunks+' missing chunks':'')+')';
+        ul.appendChild(li);});
+      el.appendChild(ul);}
+    el.hidden=false;if(btn)btn.disabled=true;window._wasRunning=true;}
   else{el.hidden=true;if(window._wasRunning){location.reload()}}}).catch(function(){});}
 poll();setInterval(poll,5000);
 """
