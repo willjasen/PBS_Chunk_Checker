@@ -834,7 +834,7 @@ function refreshResults(){
 if(window.EventSource){
   var es=new EventSource('api/events');
   es.onmessage=function(e){var p;try{p=JSON.parse(e.data)}catch(x){return}
-    renderProgress(p);setLive('Live: updated '+new Date().toLocaleTimeString());
+    renderProgress(p);
     var n=(p.completed||[]).length;
     if(p.running&&n!==window._lastN){window._lastN=n;refreshResults();}
     if(!p.running)window._lastN=-1;};
