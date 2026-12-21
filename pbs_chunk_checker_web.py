@@ -870,7 +870,7 @@ def render_page(scanner: Scanner) -> str:
             w("</div>")
             groups = d.get("groups", [])
             if groups:
-                w("<table class='sortable'><thead><tr><th>Status</th><th>Backup group</th><th>Name</th>"
+                w("<table class='sortable'><thead><tr><th>Status</th><th>Name</th>"
                   "<th class='n'>Snapshots</th><th>Newest snapshot</th>"
                   "<th class='n'>Referenced</th><th class='n'>Only this group</th>"
                   "<th class='n'>Missing</th><th class='n'>Index errors</th></tr></thead><tbody>")
@@ -879,7 +879,7 @@ def render_page(scanner: Scanner) -> str:
                     age_html = fmt_snapshot_cell(g.get("newest_snapshot"), age)
                     w(f"<tr><td data-v='{_STATUS_RANK.get(g['status'], 1)}'>"
                       f"<span class='badge b-{e(g['status'])}'>{e(g['status'])}</span></td>"
-                      f"<td>{e(display_label(g['label']))}</td><td>{e(g.get('description', ''))}</td>"
+                      f"<td title='{e(display_label(g['label']))}'>{e(g.get('description', ''))}</td>"
                       f"<td class='n'>{g['snapshots']}</td>"
                       f"<td data-v='{age if age is not None else 1e9}'>{age_html}</td>"
                       f"<td class='n' data-v='{g['referenced_bytes']}'>{e(fmt_bytes(g['referenced_bytes']))}</td>"
