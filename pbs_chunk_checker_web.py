@@ -633,6 +633,17 @@ def fmt_duration(sec: Optional[float]) -> str:
     return pcc.format_elapsed(float(sec))
 
 
+def fmt_when(iso: Optional[str]) -> str:
+    """'2026-12-21T20:13:19+00:00' -> 'Dec 21, 2026 20:13 UTC'."""
+    if not iso:
+        return "–"
+    try:
+        when = datetime.fromisoformat(iso).astimezone(timezone.utc)
+    except ValueError:
+        return iso
+    return when.strftime("%b %-d, %Y %H:%M UTC")
+
+
 def fmt_snapshot(name: Optional[str], age_h: Optional[float]) -> str:
     """Readable newest-snapshot text, e.g. 'Dec 9, 2026 04:08 UTC · 12 days ago'."""
     if not name:
@@ -842,7 +853,7 @@ def render_page(scanner: Scanner) -> str:
         if data.get("live"):
             w("<b>Overall status</b><div class='muted'>Scan in progress: groups appear as they complete")
         else:
-            w(f"<b>Overall status</b><div class='muted'>Last scan finished {e(data['finished_at'])} "
+            w(f"<b>Overall status</b><div class='muted'>Last scan finished {e(fmt_when(data['finished_at']))} "
               f"(took {e(fmt_duration(data.get('duration_seconds')))}, {e(data.get('trigger', ''))})")
         if cfg.interval_hours > 0:
             w(f" · scans every {cfg.interval_hours:g} h")
