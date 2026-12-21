@@ -678,25 +678,24 @@ def fmt_when(iso: Optional[str]) -> str:
     return when.strftime("%b %-d, %Y %H:%M UTC")
 
 
-def fmt_snapshot(name: Optional[str], age_h: Optional[float]) -> str:
-    """Readable newest-snapshot text, e.g. 'Dec 9, 2026 04:08 UTC · 12 days ago'."""
+def fmt_snapshot(name: Optional[str], age_h: Optional[float]) -> Tuple[str, str]:
+    """(relative age, full time) of the newest snapshot, e.g. ('3 hours ago', 'Dec 21, 2026 17:00 UTC')."""
     if not name:
-        return "none"
+        return "none", ""
     try:
         when = datetime.strptime(name, "%Y-%m-%dT%H:%M:%SZ")
-        when_txt = when.strftime("%b %-d, %Y %H:%M UTC")
+        full = when.strftime("%b %-d, %Y %H:%M UTC")
     except ValueError:
-        when_txt = name
+        full = name
     if age_h is None:
-        return when_txt
+        return full, full
     if age_h < 1:
         ago = "less than an hour ago"
     elif age_h < 48:
         ago = f"{round(age_h):d} hours ago"
     else:
-        days = round(age_h / 24)
-        ago = f"{days} days ago"
-    return f"{when_txt} · {ago}"
+        ago = f"{round(age_h / 24)} days ago"
+    return ago, full
 
 
 def prometheus_metrics(scanner: Scanner) -> str:
@@ -934,12 +933,12 @@ def render_page(scanner: Scanner) -> str:
                   "<th class='n'>Missing</th><th class='n'>Index errors</th></tr></thead><tbody>")
                 for g in sorted(groups, key=lambda x: -x["referenced_bytes"]):
                     age = g.get("newest_age_hours")
-                    age_txt = fmt_snapshot(g.get("newest_snapshot"), age)
+                    age_txt, age_full = fmt_snapshot(g.get("newest_snapshot"), age)
                     w(f"<tr><td data-v='{_STATUS_RANK.get(g['status'], 1)}'>"
                       f"<span class='badge b-{e(g['status'])}'>{e(g['status'])}</span></td>"
                       f"<td>{e(g['label'].removeprefix('ns/'))}</td>"
                       f"<td>{e(g.get('description') or '–')}</td><td class='n'>{g['snapshots']}</td>"
-                      f"<td data-v='{age if age is not None else 1e9}'>{e(age_txt)}</td>"
+                      f"<td data-v='{age if age is not None else 1e9}' title='{e(age_full)}'>{e(age_txt)}</td>"
                       f"<td class='n' data-v='{g['referenced_bytes']}'>{e(fmt_bytes(g['referenced_bytes']))}</td>"
                       f"<td class='n' data-v='{g['exclusive_bytes']}'>{e(fmt_bytes(g['exclusive_bytes']))}</td>"
                       f"<td class='n {'v-ok' if not g['missing_chunks'] else 'v-bad'}'>{g['missing_chunks']}</td>"
