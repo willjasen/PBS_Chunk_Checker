@@ -266,6 +266,16 @@ class Progress:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._data: Dict[str, Any] = {"running": False}
+        self._partial: Optional[Dict[str, Any]] = None
+
+    def set_partial(self, result: Optional[Dict[str, Any]]) -> None:
+        """The datastore result being built right now (groups so far), for the live page."""
+        with self._lock:
+            self._partial = result
+
+    def partial(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            return dict(self._partial, groups=list(self._partial.get("groups", []))) if self._partial else None
 
     def update(self, **kw: Any) -> None:
         with self._lock:
@@ -442,6 +452,7 @@ def scan_datastore(name: str, cfg: Config, progress: Progress) -> Dict[str, Any]
                 "status": g_status,
             })
             progress.add_completed(result["groups"][-1])
+            progress.set_partial(result)
             totals["index_files"] += len(index_files)
             totals["snapshots"] += len(snaps)
             totals["references"] += refs
@@ -600,6 +611,7 @@ class Scanner:
             with self._result_lock:
                 self.result = data
             self._save(data)
+            self.progress.set_partial(None)
             self.progress.reset(running=False)
             log(f"Scan finished: {overall} in {data['duration_seconds']}s")
             return data
@@ -722,6 +734,7 @@ details summary{cursor:pointer;color:var(--muted);margin-top:8px}code{font-size:
 
 PAGE_JS = """
 var lastP=null;
+document.addEventListener('toggle',function(e){if(e.target&&e.target.matches&&e.target.matches('details.completed'))window._detOpen=e.target.open;},true);
 function setLive(msg){var s=document.getElementById('live');if(s)s.textContent=msg;}
 function initSortable(root){
   root.querySelectorAll('table.sortable').forEach(function(t){
@@ -748,7 +761,7 @@ function renderProgress(p){
     head.textContent=t;
     var done=p.completed||[];
     var det=el.querySelector('details.completed');
-    if(!det){det=document.createElement('details');det.className='completed';
+    if(!det){det=document.createElement('details');det.className='completed';det.open=!!window._detOpen;
       var sm=document.createElement('summary');det.appendChild(sm);
       var ul0=document.createElement('ul');ul0.className='problems';det.appendChild(ul0);
       el.appendChild(det);}
@@ -768,6 +781,7 @@ function renderProgress(p){
 function refreshResults(){
   fetch('./',{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.text()}).then(function(h){
     var doc=new DOMParser().parseFromString(h,'text/html');
+    var od=document.querySelector('details.completed');if(od)window._detOpen=od.open;
     var nm=doc.querySelector('main'),om=document.querySelector('main');
     if(nm&&om){om.replaceWith(nm);initSortable(document);}
     if(lastP)renderProgress(lastP);
@@ -777,15 +791,32 @@ function refreshResults(){
 if(window.EventSource){
   var es=new EventSource('api/events');
   es.onmessage=function(e){var p;try{p=JSON.parse(e.data)}catch(x){return}
-    renderProgress(p);setLive('Live: updated '+new Date().toLocaleTimeString());};
+    renderProgress(p);setLive('Live: updated '+new Date().toLocaleTimeString());
+    var n=(p.completed||[]).length;
+    if(p.running&&n!==window._lastN){window._lastN=n;refreshResults();}
+    if(!p.running)window._lastN=-1;};
   es.onerror=function(){setLive('Live updates paused, reconnecting…');};
 }
 """
 
 
+def live_view(data: Optional[Dict[str, Any]], partial: Dict[str, Any]) -> Dict[str, Any]:
+    """The last saved result with the datastore being scanned shown group by group so far."""
+    base = dict(data) if data else {"status": STATUS_UNKNOWN, "problems": [], "datastores": []}
+    base["live"] = True
+    rows = dict(partial, status=STATUS_UNKNOWN, problems=[], totals={}, live=True)
+    # Dedup totals and exclusive sizes need the whole datastore; leave them blank until it finishes.
+    rows["groups"] = [dict(g, exclusive_bytes=None) for g in partial.get("groups", [])]
+    base["datastores"] = [d for d in base.get("datastores", []) if d.get("name") != partial.get("name")] + [rows]
+    return base
+
+
 def render_page(scanner: Scanner) -> str:
     e = html.escape
     data = scanner.latest()
+    partial = scanner.progress.partial() if scanner.is_running() else None
+    if partial:
+        data = live_view(data, partial)
     cfg = scanner.cfg
     out: List[str] = []
     w = out.append
@@ -808,8 +839,11 @@ def render_page(scanner: Scanner) -> str:
     else:
         st = data["status"]
         w(f"<div class='card'><div class='hero'><span class='badge b-{e(st)}'>{e(st)}</span><div>")
-        w(f"<b>Overall status</b><div class='muted'>Last scan finished {e(data['finished_at'])} "
-          f"(took {e(fmt_duration(data.get('duration_seconds')))}, {e(data.get('trigger', ''))})")
+        if data.get("live"):
+            w("<b>Overall status</b><div class='muted'>Scan in progress: groups appear as they complete")
+        else:
+            w(f"<b>Overall status</b><div class='muted'>Last scan finished {e(data['finished_at'])} "
+              f"(took {e(fmt_duration(data.get('duration_seconds')))}, {e(data.get('trigger', ''))})")
         if cfg.interval_hours > 0:
             w(f" · scans every {cfg.interval_hours:g} h")
         w("</div></div></div>")
