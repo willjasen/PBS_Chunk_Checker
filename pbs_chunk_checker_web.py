@@ -607,6 +607,7 @@ class Scanner:
         self._cancelled_at = 0.0
         self.state_file = Path(cfg.state_dir) / "last_scan.json"
         self.result: Optional[Dict[str, Any]] = self._load()
+        self._clear_resolved_chunk_errors()
 
     def _load_cache(self) -> Dict[Tuple[str, str], Dict[str, Any]]:
         """Per-group results from the last scan, so a restart does not force a full re-read."""
@@ -643,6 +644,35 @@ class Scanner:
             os.replace(tmp, self.state_file)
         except OSError as exc:
             log(f"Could not save scan result: {exc}")
+
+    def _clear_resolved_chunk_errors(self) -> None:
+        """Drop a stored "chunk store not found" error once the chunk store is there now.
+
+        Only the stale error is removed; a datastore left with no other results shows as
+        unknown until it is scanned. The saved result is rewritten so the page matches."""
+        data = self.result
+        if not data:
+            return
+        changed = False
+        for d in data.get("datastores", []):
+            stale = [p for p in d.get("problems", []) if p.startswith("Chunk store not found")]
+            if not stale:
+                continue
+            try:
+                path = pcc.get_datastore_path(d["name"])
+            except (Exception, SystemExit):
+                continue
+            if not (Path(path) / ".chunks").is_dir():
+                continue
+            d["problems"] = [p for p in d.get("problems", []) if not p.startswith("Chunk store not found")]
+            if not d["problems"] and not d.get("groups") and not d.get("totals"):
+                d["status"] = STATUS_UNKNOWN
+            changed = True
+            log(f"Cleared stale chunk store error for {d['name']}; chunk store found at {path}")
+        if changed:
+            data["status"] = worst_status(*(d.get("status", STATUS_UNKNOWN) for d in data.get("datastores", []))) \
+                if data.get("datastores") else data.get("status", STATUS_UNKNOWN)
+            self._save(data)
 
     def latest(self) -> Optional[Dict[str, Any]]:
         with self._result_lock:

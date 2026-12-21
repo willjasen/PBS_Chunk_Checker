@@ -212,6 +212,19 @@ class WebServiceTest(unittest.TestCase):
         self.assertIn("Disk used", page)
         self.assertIn("Not scanned yet.", page)
 
+    def test_stale_chunk_store_error_is_cleared(self):
+        fresh = tempfile.mkdtemp()
+        stored = {"status": "critical", "finished_epoch": 1.0, "datastores": [
+            {"name": "store1", "status": "critical", "problems": ["Chunk store not found at /old/.chunks."],
+             "groups": [], "totals": {}}]}
+        Path(fresh, "last_scan.json").write_text(json.dumps(stored))
+        cfg = web.parse_args(["--state-dir", fresh, "--port", "0", "--datastore", "store1"])
+        scanner = web.Scanner(cfg)
+        d = scanner.latest()["datastores"][0]
+        self.assertEqual(d["problems"], [])
+        self.assertEqual(d["status"], "unknown")
+        self.assertEqual(scanner.latest()["status"], "unknown")
+
     def test_http_endpoints(self):
         server = web.ThreadingHTTPServer(("127.0.0.1", 0), web.make_handler(self.scanner))
         threading.Thread(target=server.serve_forever, daemon=True).start()
