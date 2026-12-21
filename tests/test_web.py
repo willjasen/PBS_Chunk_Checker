@@ -193,6 +193,14 @@ class WebServiceTest(unittest.TestCase):
         self.assertTrue(cache, "finished group was not cached")
         self.assertIsNone(web.Scanner(cfg).latest())
 
+    def test_scan_one_datastore(self):
+        fresh = tempfile.mkdtemp()
+        cfg = web.parse_args(["--state-dir", fresh, "--port", "0", "--threads", "4"])
+        scanner = web.Scanner(cfg)
+        result = scanner.run_once(trigger="test", only=["store1"])
+        self.assertEqual([d["name"] for d in result["datastores"]], ["store1"])
+        self.assertIn("class='ds-scan' data-ds='store1'", web.render_page(scanner))
+
     def test_http_endpoints(self):
         server = web.ThreadingHTTPServer(("127.0.0.1", 0), web.make_handler(self.scanner))
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -207,6 +215,11 @@ class WebServiceTest(unittest.TestCase):
             self.assertIn('pbs_cc_datastore_missing_chunks{datastore="store1"} 1', metrics)
             req = urllib.request.Request(base + "/api/scan", method="POST")
             self.assertEqual(urllib.request.urlopen(req).status, 202)
+            bad = urllib.request.Request(base + "/api/scan?datastore=nope", method="POST")
+            with self.assertRaises(urllib.error.HTTPError) as bad_cm:
+                urllib.request.urlopen(bad)
+            self.assertEqual(bad_cm.exception.code, 400)
+            bad_cm.exception.close()
             stop = urllib.request.Request(base + "/api/scan/stop", method="POST")
             with self.assertRaises(urllib.error.HTTPError) as cm:
                 urllib.request.urlopen(stop)

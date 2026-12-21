@@ -601,6 +601,7 @@ class Scanner:
         self._run_lock = threading.Lock()
         self._result_lock = threading.Lock()
         self._wake = threading.Event()
+        self._only: Optional[List[str]] = None  # datastores for the next manual scan, None = all
         self._stop = threading.Event()
         self._cancelled_at = 0.0
         self.state_file = Path(cfg.state_dir) / "last_scan.json"
@@ -649,10 +650,12 @@ class Scanner:
     def is_running(self) -> bool:
         return self._run_lock.locked()
 
-    def request_scan(self) -> bool:
-        """Ask the background thread to scan now. Returns False if already running."""
+    def request_scan(self, only: Optional[List[str]] = None) -> bool:
+        """Ask the background thread to scan now (only the given datastores, if any).
+        Returns False if a scan is already running."""
         if self.is_running():
             return False
+        self._only = list(only) if only else None
         self._wake.set()
         return True
 
@@ -685,18 +688,20 @@ class Scanner:
             manual = self._wake.is_set()
             self._wake.clear()
             if manual or (self._due() and (not first or self.cfg.scan_on_start)):
-                self.run_once(trigger="manual" if manual else "schedule")
+                only = self._only if manual else None
+                self._only = None
+                self.run_once(trigger="manual" if manual else "schedule", only=only)
             first = False
             self._wake.wait(timeout=60)
 
-    def run_once(self, trigger: str = "manual") -> Dict[str, Any]:
+    def run_once(self, trigger: str = "manual", only: Optional[List[str]] = None) -> Dict[str, Any]:
         with self._run_lock:
             started = time.time()
             self.progress.reset(running=True, started_at=utc_now_iso(), trigger=trigger,
                                 phase="listing datastores")
             log(f"Scan started ({trigger})")
             self.progress.clear_cancel()
-            names = self.cfg.datastores or pcc.list_datastores()
+            names = only or self.cfg.datastores or pcc.list_datastores()
             ds_results = []
             cancelled = False
             for i, name in enumerate(names):
@@ -723,6 +728,10 @@ class Scanner:
                 self.progress.reset(running=False)
                 log("Scan stopped on request; the previous result is kept")
                 return {}
+            if only:
+                rescanned = set(names)
+                kept = [d for d in (self.result or {}).get("datastores", []) if d.get("name") not in rescanned]
+                ds_results = kept + ds_results
             problems = []
             if not names:
                 problems.append("No datastores found (is this a Proxmox Backup Server?).")
@@ -892,6 +901,8 @@ function initSortable(root){
 }
 initSortable(document);
 document.addEventListener('click',function(e){
+  var db=e.target.closest?e.target.closest('.ds-scan'):null;
+  if(db&&!db.disabled){db.disabled=true;fetch('api/scan?datastore='+encodeURIComponent(db.dataset.ds),{method:'POST'});return;}
   var b=e.target.closest?e.target.closest('#scan'):null;
   if(b&&!b.disabled){
     if(b.dataset.running==='1'){b.disabled=true;b.textContent='Stopping...';fetch('api/scan/stop',{method:'POST'});}
@@ -920,6 +931,7 @@ function stageText(p){
 }
 function renderProgress(p){
   lastP=p;
+  document.querySelectorAll('.ds-scan').forEach(function(x){x.disabled=!!p.running;});
   var btn=document.getElementById('scan');
   if(btn){
     if(p.running){btn.dataset.running='1';btn.textContent=p.cancelling?'Stopping...':'Stop scan';btn.disabled=!!p.cancelling;}
@@ -1004,6 +1016,14 @@ def live_view(data: Optional[Dict[str, Any]], partial: Dict[str, Any]) -> Dict[s
     return base
 
 
+def ds_scan_button(scanner: Scanner, name: str) -> str:
+    """A Scan now button for one datastore section (empty when manual scans are disabled)."""
+    if not scanner.cfg.allow_manual_scan:
+        return ""
+    disabled = " disabled" if scanner.is_running() else ""
+    return f"<button class='ds-scan' data-ds='{html.escape(name)}'{disabled}>Scan now</button>"
+
+
 def render_page(scanner: Scanner) -> str:
     e = html.escape
     data = scanner.latest()
@@ -1051,7 +1071,7 @@ def render_page(scanner: Scanner) -> str:
         for d in data.get("datastores", []):
             t = d.get("totals", {})
             w(f"<div class='card'><h2>{e(d['name'])} <span class='badge b-{e(d['status'])}'>"
-              f"{e(d['status'])}</span></h2>")
+              f"{e(d['status'])}</span></h2>{ds_scan_button(scanner, d['name'])}")
             if d.get("path"):
                 w(f"<div class='muted'><code>{e(d['path'])}</code> · scanned in "
                   f"{e(fmt_duration(d.get('duration_seconds')))}</div>")
@@ -1106,7 +1126,7 @@ def render_page(scanner: Scanner) -> str:
     for name in cfg.datastores:
         if name not in shown:
             w(f"<div class='card'><h2>{e(name)} <span class='badge b-unknown'>unknown</span></h2>"
-              "<div class='muted'>Not scanned yet.</div></div>")
+              f"{ds_scan_button(scanner, name)}<div class='muted'>Not scanned yet.</div></div>")
     w("<div class='muted'>“Referenced” is the deduplicated size of all chunks a group uses "
       "(what PBS_Chunk_Checker reports). “Only this group” is the space that would be freed "
       "after pruning the group and running garbage collection. "
@@ -1182,7 +1202,7 @@ def make_handler(scanner: Scanner):
                 self._send(404, "not found\n", "text/plain")
 
         def do_POST(self) -> None:
-            path = self.path.split("?", 1)[0]
+            path, _, query = self.path.partition("?")
             if path == "/api/scan/stop":
                 if scanner.request_cancel():
                     self._json(HTTPStatus.ACCEPTED, {"stopping": True})
@@ -1195,8 +1215,17 @@ def make_handler(scanner: Scanner):
             if not scanner.cfg.allow_manual_scan:
                 self._json(HTTPStatus.FORBIDDEN, {"error": "manual scans are disabled"})
                 return
-            if scanner.request_scan():
-                self._json(HTTPStatus.ACCEPTED, {"started": True})
+            params = urllib.parse.parse_qs(query)
+            only = None
+            if params.get("datastore"):
+                name = params["datastore"][0]
+                known = set(scanner.cfg.datastores) | {d.get("name") for d in (scanner.latest() or {}).get("datastores", [])}
+                if name not in known:
+                    self._json(HTTPStatus.BAD_REQUEST, {"error": f"unknown datastore: {name}"})
+                    return
+                only = [name]
+            if scanner.request_scan(only):
+                self._json(HTTPStatus.ACCEPTED, {"started": True, "datastores": only or "all"})
             else:
                 self._json(HTTPStatus.CONFLICT, {"started": False, "error": "scan already running"})
 
