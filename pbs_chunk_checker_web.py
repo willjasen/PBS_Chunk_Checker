@@ -39,7 +39,7 @@ from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import pbs_chunk_checker as pcc
 
@@ -229,7 +229,12 @@ OWNER_BITS = 24
 OWNER_MASK = (1 << OWNER_BITS) - 1
 
 
-def scan_datastore(name: str, cfg: Config, progress: Progress) -> Dict[str, Any]:
+def scan_datastore(
+    name: str,
+    cfg: Config,
+    progress: Progress,
+    on_update: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Dict[str, Any]:
     """Scan one datastore and return its result dictionary."""
     started = time.time()
     result: Dict[str, Any] = {
@@ -368,6 +373,8 @@ def scan_datastore(name: str, cfg: Config, progress: Progress) -> Dict[str, Any]
                 "missing_chunks": g_missing,
                 "status": g_status,
             })
+            if on_update:
+                on_update(result)
             totals["index_files"] += len(index_files)
             totals["snapshots"] += len(snaps)
             totals["references"] += refs
@@ -439,6 +446,8 @@ class Scanner:
         self._stop = threading.Event()
         self.state_file = Path(cfg.state_dir) / "last_scan.json"
         self.result: Optional[Dict[str, Any]] = self._load()
+        # Result of the scan in progress, updated after every backup group.
+        self.partial: Optional[Dict[str, Any]] = None
 
     def _load(self) -> Optional[Dict[str, Any]]:
         try:
@@ -460,6 +469,11 @@ class Scanner:
     def latest(self) -> Optional[Dict[str, Any]]:
         with self._result_lock:
             return self.result
+
+    def current(self) -> Optional[Dict[str, Any]]:
+        """Partial result while a scan runs, otherwise the latest finished result."""
+        with self._result_lock:
+            return self.partial or self.result
 
     def is_running(self) -> bool:
         return self._run_lock.locked()
@@ -500,12 +514,25 @@ class Scanner:
                                 phase="listing datastores")
             log(f"Scan started ({trigger})")
             names = self.cfg.datastores or pcc.list_datastores()
-            ds_results = []
+            ds_results: List[Dict[str, Any]] = []
+
+            def publish(current_ds: Dict[str, Any]) -> None:
+                with self._result_lock:
+                    self.partial = {
+                        "status": STATUS_UNKNOWN,
+                        "trigger": trigger,
+                        "started_at": datetime.fromtimestamp(started, timezone.utc)
+                        .replace(microsecond=0).isoformat(),
+                        "problems": [],
+                        "datastores": ds_results + [current_ds],
+                    }
+
             for i, name in enumerate(names):
                 self.progress.update(datastore=name, datastore_index=i + 1,
                                      datastore_total=len(names))
                 try:
-                    ds_results.append(scan_datastore(name, self.cfg, self.progress))
+                    ds_results.append(
+                        scan_datastore(name, self.cfg, self.progress, on_update=publish))
                 except Exception as exc:  # keep the service alive on unexpected errors
                     log(f"Scan of datastore {name} failed: {exc!r}")
                     ds_results.append({"name": name, "status": STATUS_CRITICAL,
@@ -530,6 +557,7 @@ class Scanner:
             }
             with self._result_lock:
                 self.result = data
+                self.partial = None
             self._save(data)
             self.progress.reset(running=False)
             log(f"Scan finished: {overall} in {data['duration_seconds']}s")
@@ -643,7 +671,8 @@ if(btn){btn.addEventListener('click',function(){btn.disabled=true;
 function poll(){fetch('api/progress').then(function(r){return r.json()}).then(function(p){
   var el=document.getElementById('progress');if(!el)return;
   if(p.running){var t='Scanning';if(p.datastore)t+=' '+p.datastore;if(p.group_total)t+=' \\u2014 group '+p.group_index+'/'+p.group_total+' ('+p.group+', '+p.phase+')';
-    el.textContent=t;el.hidden=false;if(btn)btn.disabled=true;window._wasRunning=true;}
+    el.textContent=t;el.hidden=false;if(btn)btn.disabled=true;window._wasRunning=true;
+    if(!window._reloadT){window._reloadT=setTimeout(function(){location.reload()},10000);}}
   else{el.hidden=true;if(window._wasRunning){location.reload()}}}).catch(function(){});}
 poll();setInterval(poll,5000);
 """
@@ -651,7 +680,7 @@ poll();setInterval(poll,5000);
 
 def render_page(scanner: Scanner) -> str:
     e = html.escape
-    data = scanner.latest()
+    data = scanner.current()
     cfg = scanner.cfg
     out: List[str] = []
     w = out.append
@@ -673,8 +702,12 @@ def render_page(scanner: Scanner) -> str:
     else:
         st = data["status"]
         w(f"<div class='card'><div class='hero'><span class='badge b-{e(st)}'>{e(st)}</span><div>")
-        w(f"<b>Overall status</b><div class='muted'>Last scan finished {e(data['finished_at'])} "
-          f"(took {e(fmt_duration(data.get('duration_seconds')))}, {e(data.get('trigger', ''))})")
+        if scanner.is_running():
+            w(f"<b>Scan in progress</b><div class='muted'>Started {e(data.get('started_at', ''))}; "
+              "each backup group appears here as soon as it is done")
+        else:
+            w(f"<b>Overall status</b><div class='muted'>Last scan finished {e(data['finished_at'])} "
+              f"(took {e(fmt_duration(data.get('duration_seconds')))}, {e(data.get('trigger', ''))})")
         if cfg.interval_hours > 0:
             w(f" · scans every {cfg.interval_hours:g} h")
         w("</div></div></div>")
@@ -687,8 +720,8 @@ def render_page(scanner: Scanner) -> str:
 
         for d in data.get("datastores", []):
             t = d.get("totals", {})
-            w(f"<div class='card'><h2>{e(d['name'])} <span class='badge b-{e(d['status'])}'>"
-              f"{e(d['status'])}</span></h2>")
+            w(f"<div class='card'><h2>{e(d['name'])} <span class='badge b-{e(d.get('status', STATUS_UNKNOWN))}'>"
+              f"{e(d.get('status', STATUS_UNKNOWN))}</span></h2>")
             if d.get("path"):
                 w(f"<div class='muted'><code>{e(d['path'])}</code> · scanned in "
                   f"{e(fmt_duration(d.get('duration_seconds')))}</div>")
@@ -777,7 +810,7 @@ def make_handler(scanner: Scanner):
             if path in ("/", "/index.html"):
                 self._send(200, render_page(scanner), "text/html; charset=utf-8")
             elif path == "/api/status":
-                data = scanner.latest()
+                data = scanner.current()
                 self._json(200, data if data else {"status": STATUS_UNKNOWN, "datastores": []})
             elif path == "/api/progress":
                 self._json(200, scanner.progress.snapshot())

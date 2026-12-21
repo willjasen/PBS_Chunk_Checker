@@ -116,6 +116,23 @@ class WebServiceTest(unittest.TestCase):
         self.assertEqual(again.latest()["status"], web.STATUS_CRITICAL)
         self.assertFalse(again._due())
 
+    def test_partial_updates_per_group(self):
+        seen = []
+        web.scan_datastore("store1", self.cfg, web.Progress(),
+                           on_update=lambda ds: seen.append(len(ds["groups"])))
+        self.assertEqual(seen, [1, 2, 3, 4, 5])
+
+    def test_partial_result_visible_while_running(self):
+        scanner = web.Scanner(self.cfg)
+        scanner.partial = {"status": web.STATUS_UNKNOWN, "datastores": [{"name": "x", "groups": []}]}
+        self.assertIs(scanner.current(), scanner.partial)
+        with scanner._run_lock:  # simulate a scan in progress
+            page = web.render_page(scanner)
+        self.assertIn("Scan in progress", page)
+        self.assertIn("<h2>x ", page)
+        scanner.partial = None
+        self.assertIs(scanner.current(), scanner.result)
+
     def test_unknown_datastore(self):
         r = web.scan_datastore("nope", self.cfg, web.Progress())
         self.assertEqual(r["status"], web.STATUS_CRITICAL)
