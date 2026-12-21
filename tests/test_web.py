@@ -143,11 +143,17 @@ class WebServiceTest(unittest.TestCase):
 
     def test_event_payload_carries_page_content(self):
         import json as _json
-        msg = web.sse_message(self.scanner)
-        self.assertTrue(msg.startswith(b"data: "))
-        body = _json.loads(msg[len(b"data: "):].rstrip(b"\n"))
+        msg = web.sse_message(self.scanner).decode()
+        self.assertTrue(msg.startswith("event: content\ndata: "))
+        body = _json.loads(msg.split("data: ", 1)[1].rstrip("\n"))
         self.assertIn("<h2>store1", body)
         self.assertNotIn("<main>", body)
+        self.assertNotIn("id='progress'", body)
+
+    def test_progress_is_split_from_content(self):
+        content, prog = web.split_progress(web.render_main(self.scanner))
+        self.assertIn("id='progress'", prog)
+        self.assertNotIn("id='progress'", content)
 
     def test_bump_increments_version(self):
         scanner = web.Scanner(self.cfg)

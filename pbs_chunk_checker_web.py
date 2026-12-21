@@ -27,6 +27,7 @@ import concurrent.futures as futures
 import html
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -753,9 +754,21 @@ function bind(){
   var btn=document.getElementById('scan');
   if(btn){btn.addEventListener('click',function(){btn.disabled=true;fetch('api/scan',{method:'POST'});});}
 }
+var lastProgress='';
 bind();
 var es=new EventSource('api/events');
-es.onmessage=function(ev){document.querySelector('main').innerHTML=JSON.parse(ev.data);bind();};
+es.addEventListener('content',function(ev){
+  var m=document.querySelector('main');
+  m.innerHTML=JSON.parse(ev.data);
+  if(lastProgress){m.insertAdjacentHTML('afterbegin',lastProgress);}
+  bind();
+});
+es.addEventListener('progress',function(ev){
+  lastProgress=JSON.parse(ev.data);
+  var el=document.getElementById('progress');
+  if(el){el.outerHTML=lastProgress;}
+  else{document.querySelector('main').insertAdjacentHTML('afterbegin',lastProgress);}
+});
 """
 
 
@@ -907,9 +920,25 @@ def render_main(scanner: Scanner) -> str:
     return page.split("<main>", 1)[1].rsplit("</main>", 1)[0]
 
 
+_PROGRESS_RE = re.compile(r"<div id='progress'.*?</div>", re.S)
+
+
+def split_progress(main_html: str) -> Tuple[str, str]:
+    """Separate the progress line from the rest of the page content."""
+    m = _PROGRESS_RE.search(main_html)
+    prog = m.group(0) if m else ""
+    return main_html.replace(prog, "", 1), prog
+
+
+def sse_event(name: str, html_text: str) -> bytes:
+    """One named server-sent event carrying HTML as a JSON string."""
+    return f"event: {name}\ndata: {json.dumps(html_text)}\n\n".encode("utf-8")
+
+
 def sse_message(scanner: Scanner) -> bytes:
-    """One server-sent event carrying the new page content as a JSON string."""
-    return f"data: {json.dumps(render_main(scanner))}\n\n".encode("utf-8")
+    """The content event for the current state (used by tests and the stream)."""
+    content, _ = split_progress(render_main(scanner))
+    return sse_event("content", content)
 
 
 # =============================================================================
@@ -946,6 +975,8 @@ def make_handler(scanner: Scanner):
             self.send_header("X-Accel-Buffering", "no")
             self.end_headers()
             last = -1
+            last_content: Optional[str] = None
+            last_progress: Optional[str] = None
             try:
                 while True:
                     with scanner._changed:
@@ -955,7 +986,15 @@ def make_handler(scanner: Scanner):
                         self.wfile.write(b": keepalive\n\n")
                     else:
                         last = scanner.version
-                        self.wfile.write(sse_message(scanner))
+                        # Send the table only when its contents change, so hover
+                        # tooltips are not lost on every progress tick.
+                        content, progress = split_progress(render_main(scanner))
+                        if content != last_content:
+                            self.wfile.write(sse_event("content", content))
+                            last_content = content
+                        if progress != last_progress:
+                            self.wfile.write(sse_event("progress", progress))
+                            last_progress = progress
                         time.sleep(0.5)  # coalesce bursts of progress updates
                     self.wfile.flush()
             except OSError:
