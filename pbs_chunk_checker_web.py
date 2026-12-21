@@ -861,7 +861,7 @@ def fmt_snapshot_cell(name: Optional[str], age_h: Optional[float]) -> str:
 
 def fmt_local(epoch: float) -> str:
     """Unix time -> 'Dec 21, 2026 15:13 EST' in the server's timezone."""
-    return datetime.fromtimestamp(epoch).astimezone().strftime("%b %d, %Y %H:%M %Z")
+    return datetime.fromtimestamp(epoch).astimezone().strftime("%b %d, %Y %I:%M %p %Z")
 
 
 def fmt_timestamp(iso: Optional[str]) -> str:
@@ -872,7 +872,7 @@ def fmt_timestamp(iso: Optional[str]) -> str:
         dt = datetime.fromisoformat(iso)
     except ValueError:
         return iso
-    return dt.astimezone().strftime("%d %b %Y, %H:%M %Z")
+    return dt.astimezone().strftime("%d %b %Y, %I:%M %p %Z")
 
 
 def render_page(scanner: Scanner) -> str:
