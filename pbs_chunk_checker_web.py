@@ -357,7 +357,7 @@ def scan_datastore(name: str, cfg: Config, progress: Progress) -> Dict[str, Any]
             stale = age_h is None or age_h > cfg.stale_hours
             if g_missing:
                 g_status = STATUS_CRITICAL
-            elif g_errors or stale:
+            elif g_errors:
                 g_status = STATUS_WARNING
             else:
                 g_status = STATUS_OK
@@ -419,11 +419,6 @@ def scan_datastore(name: str, cfg: Config, progress: Progress) -> Dict[str, Any]
     if totals["index_errors"]:
         statuses.append(STATUS_WARNING)
         result["problems"].append(f"{totals['index_errors']} index file(s) could not be read.")
-    if totals["stale_groups"]:
-        statuses.append(STATUS_WARNING)
-        result["problems"].append(
-            f"{totals['stale_groups']} backup group(s) have no snapshot newer than "
-            f"{cfg.stale_hours:g} hours.")
     if not groups:
         statuses.append(STATUS_WARNING)
         result["problems"].append("No backup groups found.")
