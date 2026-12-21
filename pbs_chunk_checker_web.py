@@ -829,7 +829,6 @@ function refreshResults(){
     var nm=doc.querySelector('main'),om=document.querySelector('main');
     if(nm&&om){om.replaceWith(nm);initSortable(document);}
     if(lastP)renderProgress(lastP);
-    setLive('Live: results updated '+new Date().toLocaleTimeString());
   }).catch(function(){setLive('Could not refresh results; reload the page');});
 }
 if(window.EventSource){
