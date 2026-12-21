@@ -550,6 +550,7 @@ class Scanner:
         # Per-group results from the last scan, reused while a group's index files are unchanged.
         self.cache_file = Path(cfg.state_dir) / "group_cache.pickle"
         self.group_cache: Dict[Tuple[str, str], Dict[str, Any]] = self._load_cache()
+        self._started = time.time()
         self._run_lock = threading.Lock()
         self._result_lock = threading.Lock()
         self._wake = threading.Event()
@@ -615,11 +616,13 @@ class Scanner:
         if self.cfg.interval_hours <= 0:
             return False
         latest = self.latest()
-        if not latest or "finished_epoch" not in latest:
-            return True
-        return time.time() - latest["finished_epoch"] >= self.cfg.interval_hours * 3600
+        # Count from the last finished scan, or from startup when there is none yet,
+        # so a restart never triggers a scan straight away.
+        last = latest["finished_epoch"] if latest and "finished_epoch" in latest else self._started
+        return time.time() - last >= self.cfg.interval_hours * 3600
 
     def loop(self) -> None:
+        self._started = time.time()
         first = True
         while not self._stop.is_set():
             manual = self._wake.is_set()
