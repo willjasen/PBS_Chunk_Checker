@@ -31,9 +31,12 @@ import shutil
 import signal
 import subprocess
 import sys
+import ssl
 import tempfile
 import threading
 import time
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http import HTTPStatus
@@ -186,6 +189,48 @@ def inspect_index(index_file: str) -> Tuple[Set[str], Optional[str]]:
     return set(), last_err or "unknown error"
 
 
+API_TOKEN_FILE = os.environ.get("PBS_CC_WEB_API_TOKEN_FILE", "/etc/pbs-chunk-checker/api-token")
+
+
+def first_line(text: str, limit: int = 120) -> str:
+    stripped = (text or "").strip()
+    return stripped.splitlines()[0][:limit] if stripped else ""
+
+
+def fetch_group_comments(datastore: str, namespaces: Set[str]) -> Dict[Tuple[str, str, str], str]:
+    """First line of the newest snapshot's comment for each backup group, read from the local PBS API.
+
+    Returns an empty mapping when no API token file is configured."""
+    try:
+        token = Path(API_TOKEN_FILE).read_text(encoding="utf-8").strip()
+    except OSError:
+        return {}
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE  # the local API certificate is self-signed
+    out: Dict[Tuple[str, str, str], str] = {}
+    for ns in sorted(namespaces):
+        url = f"https://127.0.0.1:8007/api2/json/admin/datastore/{urllib.parse.quote(datastore)}/snapshots"
+        if ns:
+            url += "?" + urllib.parse.urlencode({"ns": ns})
+        req = urllib.request.Request(url, headers={"Authorization": token})
+        try:
+            with urllib.request.urlopen(req, context=ctx, timeout=120) as resp:
+                rows = json.load(resp).get("data", [])
+        except Exception as exc:  # the description is optional; never fail the scan over it
+            log(f"Could not read snapshot comments for {datastore} ns={ns or 'root'}: {exc}")
+            continue
+        newest: Dict[Tuple[str, str, str], Tuple[Any, str]] = {}
+        for s in rows:
+            key = (ns, s.get("backup-type", ""), str(s.get("backup-id", "")))
+            when = s.get("backup-time", 0)
+            if key not in newest or when > newest[key][0]:
+                newest[key] = (when, first_line(s.get("comment") or ""))
+        for key, (_, comment) in newest.items():
+            out[key] = comment
+    return out
+
+
 def read_group_notes(group_path: Path) -> str:
     """The free-text notes stored with a backup group, if any (first line, shortened)."""
     try:
@@ -285,6 +330,10 @@ def scan_datastore(name: str, cfg: Config, progress: Progress) -> Dict[str, Any]
         result["problems"].append(f"Could not read filesystem usage: {exc}")
 
     groups = pcc.discover_guest_paths(ds_path)
+    group_namespaces: Set[str] = set()
+    for gpath in groups:
+        group_namespaces.add((pcc._extract_guest_location(ds_path, gpath) or ("", "", ""))[0])
+    comments = fetch_group_comments(name, group_namespaces)
     # digest (32 raw bytes) -> (size << OWNER_BITS) | owner, where owner is the
     # index + 1 of the only group using the chunk, or 0 once a second group uses it.
     # One packed int per chunk keeps memory low on datastores with millions of chunks.
@@ -374,7 +423,7 @@ def scan_datastore(name: str, cfg: Config, progress: Progress) -> Dict[str, Any]
 
             result["groups"].append({
                 "label": label,
-                "description": read_group_notes(gpath),
+                "description": comments.get((ns, btype, str(bid))) or read_group_notes(gpath),
                 "namespace": ns,
                 "type": btype,
                 "id": bid,
