@@ -8,6 +8,11 @@ import json
 import sys
 
 args = sys.argv[1:]
+if args[:2] == ["api", "get"] and args[2].endswith("/groups"):
+    # Group list for namespace; comments are multi-line to test first-line handling.
+    groups = [{"backup-type": "vm", "backup-id": "100", "comment": "web server\nsecond line"}]
+    print(json.dumps(groups))
+    sys.exit(0)
 if args[:2] != ["inspect", "file"]:
     sys.exit(2)
 path = args[-1]

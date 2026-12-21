@@ -186,6 +186,45 @@ def inspect_index(index_file: str) -> Tuple[Set[str], Optional[str]]:
     return set(), last_err or "unknown error"
 
 
+_GROUP_COMMENTS: Dict[Tuple[str, str], Dict[Tuple[str, str], str]] = {}
+
+
+def first_line(text: Any) -> str:
+    """First non-empty line of a comment, as the PBS interface shows it in the list."""
+    for line in str(text or "").splitlines():
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+def group_comments(datastore: str, namespace: str) -> Dict[Tuple[str, str], str]:
+    """Map (backup type, backup id) to the group comment for one namespace (cached).
+
+    The comment is the one PBS shows for the backup group itself, so this uses
+    the groups API rather than the snapshot list. Best effort: empty on error.
+    """
+    key = (datastore, namespace)
+    if key in _GROUP_COMMENTS:
+        return _GROUP_COMMENTS[key]
+    cmd = ["proxmox-backup-debug", "api", "get", f"/admin/datastore/{datastore}/groups",
+           "--output-format", "json"]
+    if namespace:
+        cmd += ["--ns", namespace]
+    result: Dict[Tuple[str, str], str] = {}
+    try:
+        cp = pcc.run_cmd(cmd, check=False, timeout=pcc.COMMAND_TIMEOUTS.get("debug_snapshots"))
+        payload: Any = json.loads(cp.stdout or "[]")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        payload = []
+    items = payload.get("data") if isinstance(payload, dict) else payload
+    for item in items or []:
+        if isinstance(item, dict):
+            result[(str(item.get("backup-type", "")), str(item.get("backup-id", "")))] = \
+                first_line(item.get("comment"))
+    _GROUP_COMMENTS[key] = result
+    return result
+
+
 def snapshot_epoch(name: str) -> float:
     """Unix time of a PBS snapshot directory name (UTC, e.g. 2026-03-29T23:38:38Z).
 
@@ -292,7 +331,7 @@ def scan_datastore(
             loc = pcc._extract_guest_location(ds_path, gpath) or ("", gpath.parent.name, gpath.name)
             ns, btype, bid = loc
             label = (f"ns/{ns}/" if ns else "") + f"{btype}/{bid}"
-            description = pcc.get_guest_comment_for_path(name, ds_path, gpath, simplify=False) or ""
+            description = group_comments(name, ns).get((btype, bid), "")
             progress.update(datastore=name, group=label, group_index=gi + 1,
                             group_total=len(groups), phase="indexes")
 

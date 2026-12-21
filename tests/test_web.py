@@ -133,6 +133,14 @@ class WebServiceTest(unittest.TestCase):
         scanner.partial = None
         self.assertIs(scanner.current(), scanner.result)
 
+    def test_description_is_first_comment_line(self):
+        self.assertEqual(self.group("vm/100")["description"], "web server")
+        self.assertEqual(self.group("ct/200")["description"], "")
+
+    def test_first_line_helper(self):
+        self.assertEqual(web.first_line("\n  \nname here\nmore"), "name here")
+        self.assertEqual(web.first_line(None), "")
+
     def test_unknown_datastore(self):
         r = web.scan_datastore("nope", self.cfg, web.Progress())
         self.assertEqual(r["status"], web.STATUS_CRITICAL)
