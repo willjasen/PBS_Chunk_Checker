@@ -644,21 +644,28 @@ details summary{cursor:pointer;color:var(--muted);margin-top:8px}code{font-size:
 """
 
 PAGE_JS = """
-document.querySelectorAll('table.sortable').forEach(function(t){
-  t.querySelectorAll('th').forEach(function(th,i){th.addEventListener('click',function(){
-    var rows=Array.from(t.tBodies[0].rows),asc=th.dataset.dir!=='asc';
-    t.querySelectorAll('th').forEach(function(x){delete x.dataset.dir});th.dataset.dir=asc?'asc':'desc';
-    rows.sort(function(a,b){var x=a.cells[i].dataset.v||a.cells[i].textContent,y=b.cells[i].dataset.v||b.cells[i].textContent;
-      var nx=parseFloat(x),ny=parseFloat(y);var c=(!isNaN(nx)&&!isNaN(ny))?nx-ny:x.localeCompare(y);return asc?c:-c});
-    rows.forEach(function(r){t.tBodies[0].appendChild(r)});});});});
-var btn=document.getElementById('scan');
-if(btn){btn.addEventListener('click',function(){btn.disabled=true;
-  fetch('api/scan',{method:'POST'}).then(function(){setTimeout(function(){location.reload()},1500)});});}
+var lastP=null;
 function setLive(msg){var s=document.getElementById('live');if(s)s.textContent=msg;}
-function poll(){fetch('api/progress',{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}).then(function(p){
-  setLive('Live: updated '+new Date().toLocaleTimeString());
+function initSortable(root){
+  root.querySelectorAll('table.sortable').forEach(function(t){
+    t.querySelectorAll('th').forEach(function(th,i){th.addEventListener('click',function(){
+      var rows=Array.from(t.tBodies[0].rows),asc=th.dataset.dir!=='asc';
+      t.querySelectorAll('th').forEach(function(x){delete x.dataset.dir});th.dataset.dir=asc?'asc':'desc';
+      rows.sort(function(a,b){var x=a.cells[i].dataset.v||a.cells[i].textContent,y=b.cells[i].dataset.v||b.cells[i].textContent;
+        var nx=parseFloat(x),ny=parseFloat(y);var c=(!isNaN(nx)&&!isNaN(ny))?nx-ny:x.localeCompare(y);return asc?c:-c});
+      rows.forEach(function(r){t.tBodies[0].appendChild(r)});});});});
+}
+initSortable(document);
+document.addEventListener('click',function(e){
+  var b=e.target.closest?e.target.closest('#scan'):null;
+  if(b&&!b.disabled){b.disabled=true;fetch('api/scan',{method:'POST'});}
+});
+function renderProgress(p){
+  lastP=p;
+  var btn=document.getElementById('scan');if(btn)btn.disabled=!!p.running;
   var el=document.getElementById('progress');if(!el)return;
-  if(p.running){var t='Scanning';if(p.datastore)t+=' '+p.datastore;if(p.group_total)t+=' \\u2014 group '+p.group_index+'/'+p.group_total+' ('+p.group+', '+p.phase+')';
+  if(p.running){
+    var t='Scanning';if(p.datastore)t+=' '+p.datastore;if(p.group_total)t+=' \\u2014 group '+p.group_index+'/'+p.group_total+' ('+p.group+', '+p.phase+')';
     el.textContent='';var h=document.createElement('div');h.textContent=t;el.appendChild(h);
     var done=p.completed||[];
     if(done.length){var h2=document.createElement('div');h2.textContent='Completed groups: '+done.length;el.appendChild(h2);
@@ -667,9 +674,27 @@ function poll(){fetch('api/progress',{cache:'no-store'}).then(function(r){if(!r.
         li.textContent=g.label+': '+g.status+' ('+g.referenced+' referenced'+(g.stale?', stale':'')+(g.missing_chunks?', '+g.missing_chunks+' missing chunks':'')+')';
         ul.appendChild(li);});
       el.appendChild(ul);}
-    el.hidden=false;if(btn)btn.disabled=true;window._wasRunning=true;}
-  else{el.hidden=true;if(window._wasRunning){location.reload()}}}).catch(function(){setLive('Live updates paused: cannot reach the service, retrying');});}
-poll();setInterval(poll,5000);
+    el.hidden=false;window._wasRunning=true;
+  } else {
+    el.hidden=true;
+    if(window._wasRunning){window._wasRunning=false;refreshResults();}
+  }
+}
+function refreshResults(){
+  fetch('./',{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.text()}).then(function(h){
+    var doc=new DOMParser().parseFromString(h,'text/html');
+    var nm=doc.querySelector('main'),om=document.querySelector('main');
+    if(nm&&om){om.replaceWith(nm);initSortable(document);}
+    if(lastP)renderProgress(lastP);
+    setLive('Live: results updated '+new Date().toLocaleTimeString());
+  }).catch(function(){setLive('Could not refresh results; reload the page');});
+}
+if(window.EventSource){
+  var es=new EventSource('api/events');
+  es.onmessage=function(e){var p;try{p=JSON.parse(e.data)}catch(x){return}
+    renderProgress(p);setLive('Live: updated '+new Date().toLocaleTimeString());};
+  es.onerror=function(){setLive('Live updates paused, reconnecting…');};
+}
 """
 
 
@@ -794,6 +819,25 @@ def make_handler(scanner: Scanner):
         def _json(self, code: int, obj: Any) -> None:
             self._send(code, json.dumps(obj, indent=1), "application/json")
 
+        def _stream_progress(self) -> None:
+            """Server-sent events: push the scan progress once a second until the client leaves."""
+            if self.command == "HEAD":
+                self._send(200, "", "text/event-stream")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            try:
+                while True:
+                    payload = json.dumps(scanner.progress.snapshot())
+                    self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    time.sleep(1)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+
         def do_HEAD(self) -> None:
             self.do_GET()
 
@@ -806,6 +850,8 @@ def make_handler(scanner: Scanner):
                 self._json(200, data if data else {"status": STATUS_UNKNOWN, "datastores": []})
             elif path == "/api/progress":
                 self._json(200, scanner.progress.snapshot())
+            elif path == "/api/events":
+                self._stream_progress()
             elif path == "/metrics":
                 self._send(200, prometheus_metrics(scanner), "text/plain; version=0.0.4")
             elif path == "/healthz":
