@@ -561,6 +561,27 @@ def fmt_duration(sec: Optional[float]) -> str:
     return pcc.format_elapsed(float(sec))
 
 
+def fmt_snapshot(name: Optional[str], age_h: Optional[float]) -> str:
+    """Readable newest-snapshot text, e.g. 'Dec 9, 2026 04:08 UTC · 12 days ago'."""
+    if not name:
+        return "none"
+    try:
+        when = datetime.strptime(name, "%Y-%m-%dT%H:%M:%SZ")
+        when_txt = when.strftime("%b %-d, %Y %H:%M UTC")
+    except ValueError:
+        when_txt = name
+    if age_h is None:
+        return when_txt
+    if age_h < 1:
+        ago = "less than an hour ago"
+    elif age_h < 48:
+        ago = f"{round(age_h):d} hours ago"
+    else:
+        days = round(age_h / 24)
+        ago = f"{days} days ago"
+    return f"{when_txt} · {ago}"
+
+
 def prometheus_metrics(scanner: Scanner) -> str:
     lines = []
     rank = {STATUS_OK: 0, STATUS_WARNING: 1, STATUS_CRITICAL: 2, STATUS_UNKNOWN: 3}
@@ -765,7 +786,7 @@ def render_page(scanner: Scanner) -> str:
                   "<th class='n'>Missing</th><th class='n'>Index errors</th></tr></thead><tbody>")
                 for g in sorted(groups, key=lambda x: -x["referenced_bytes"]):
                     age = g.get("newest_age_hours")
-                    age_txt = f"{g['newest_snapshot']} ({age:g} h ago)" if g.get("newest_snapshot") else "none"
+                    age_txt = fmt_snapshot(g.get("newest_snapshot"), age)
                     w(f"<tr><td data-v='{_STATUS_RANK.get(g['status'], 1)}'>"
                       f"<span class='badge b-{e(g['status'])}'>{e(g['status'])}</span></td>"
                       f"<td>{e(g['label'])}</td><td class='n'>{g['snapshots']}</td>"
