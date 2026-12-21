@@ -1,0 +1,32 @@
+[Unit]
+Description=PBS Chunk Checker web status page
+Documentation=https://github.com/willjasen/PBS_Chunk_Checker
+After=network-online.target proxmox-backup.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Settings (port, interval, datastores, ...) live in this file; see README.
+EnvironmentFile=-/etc/default/pbs-chunk-checker-web
+ExecStart=/usr/bin/python3 /opt/pbs-chunk-checker/pbs_chunk_checker_web.py
+Restart=on-failure
+RestartSec=10
+
+# Runs as root like the CLI checker, because it reads the datastore
+# config and every index and chunk file. Keep the scan from competing with
+# backups, restores and verify jobs.
+Nice=15
+IOSchedulingClass=idle
+CPUSchedulingPolicy=batch
+
+StateDirectory=pbs-chunk-checker-web
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=true
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target

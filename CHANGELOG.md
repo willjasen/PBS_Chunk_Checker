@@ -1,5 +1,11 @@
 # 📝 Changelog
 
+- Web service 0.1.0 (`pbs_chunk_checker_web.py`)
+  - Add a web service that scans all datastores on a schedule and serves a status page, a JSON API and Prometheus metrics.
+  - Report missing chunks, unreadable index files, stale backup groups and filesystem usage as an overall ok / warning / critical status.
+  - Show per backup group referenced size and the size only that group uses.
+  - Add a systemd unit, settings file and installer under `deploy/`, and tests with fake PBS tools under `tests/`.
+
 - 2.12.1
   - Include host backup groups in `--all-guests` and interactive scans, including CSV and per-snapshot reports.
   - Resolve the latest snapshot comment for host backup groups and use the correct PBS namespace for nested groups.

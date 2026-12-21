@@ -1,0 +1,28 @@
+# Settings for pbs-chunk-checker-web (systemd EnvironmentFile).
+# Restart after changes:  systemctl restart pbs-chunk-checker-web
+
+# Address and port of the status page. PBS itself uses 8007.
+PBS_CC_WEB_LISTEN=0.0.0.0
+PBS_CC_WEB_PORT=8099
+
+# Hours between scans (0 = only when "Scan now" is pressed).
+PBS_CC_WEB_INTERVAL_HOURS=24
+
+# Comma-separated datastores to scan. Empty = all datastores.
+PBS_CC_WEB_DATASTORES=
+
+# Parallel workers for index parsing and chunk stats. Default: 2 x CPU cores, max 32.
+#PBS_CC_WEB_THREADS=8
+
+# A backup group is "stale" when its newest snapshot is older than this.
+PBS_CC_WEB_STALE_HOURS=48
+
+# Filesystem usage thresholds in percent.
+PBS_CC_WEB_DISK_WARN_PCT=85
+PBS_CC_WEB_DISK_CRIT_PCT=95
+
+# Allow anyone who can reach the page to start a scan.
+PBS_CC_WEB_ALLOW_MANUAL_SCAN=true
+
+# Scan right after the service starts when the last result is older than the interval.
+PBS_CC_WEB_SCAN_ON_START=true

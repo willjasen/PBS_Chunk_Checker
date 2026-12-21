@@ -192,6 +192,67 @@ When combined with `--all-guests`, an additional CSV report is written next to t
 
 ---
 
+## 🌐 Web service (status page)
+
+`pbs_chunk_checker_web.py` wraps the checker in a small web service that runs on the PBS host, scans every datastore on a schedule and shows an overall status page. It uses only the Python standard library and imports the helpers from `pbs_chunk_checker.py`, so both files must sit in the same directory.
+
+What a scan reports for each datastore:
+- **Status**: `ok`, `warning` or `critical`, with the reasons listed at the top of the page
+  - `critical`: referenced chunks are missing from `.chunks`, the datastore cannot be resolved, or the filesystem is above the critical threshold
+  - `warning`: index files that `proxmox-backup-debug` cannot read, backup groups whose newest snapshot is older than the stale threshold, or the filesystem is above the warning threshold
+- **Totals**: deduplicated size, logical size, dedup factor, backup groups, snapshots, unique chunks and filesystem usage
+- **Per backup group** (VM, CT and host, all namespaces): snapshots, newest snapshot and its age, *referenced* size (what the CLI reports for that group) and *only this group* size (chunks no other group uses, i.e. what garbage collection would free after the group is removed)
+
+Endpoints:
+
+| Path | Description |
+|------|-------------|
+| `/` | HTML status page (sortable table, “Scan now” button, live progress) |
+| `/api/status` | Last scan result as JSON |
+| `/api/progress` | Progress of a running scan |
+| `POST /api/scan` | Start a scan now (returns 409 if one is already running) |
+| `/metrics` | Prometheus metrics (`pbs_cc_*`) |
+| `/healthz` | Liveness check |
+
+The page has **no login** and is meant for a trusted network. Anyone who can reach it can see datastore and guest names and start a scan (disable that with `PBS_CC_WEB_ALLOW_MANUAL_SCAN=false`).
+
+### Install on a PBS host
+
+```bash
+git clone https://github.com/willjasen/PBS_Chunk_Checker /opt/pbs-chunk-checker
+/opt/pbs-chunk-checker/deploy/install.sh
+```
+
+The installer adds the `pbs-chunk-checker-web` systemd unit, writes the settings file `/etc/default/pbs-chunk-checker-web` (only if it does not exist yet) and starts the service on port `8099`. To update, run `git -C /opt/pbs-chunk-checker pull` and the installer again.
+
+The first scan starts right after the service starts. Like the CLI, a scan runs `proxmox-backup-debug inspect file` on every index file, so it can take a long time on large datastores. The unit runs it with low CPU and idle I/O priority. The last result is kept in `/var/lib/pbs-chunk-checker-web/last_scan.json`, so a restart does not trigger a new scan unless the interval has passed.
+
+### Settings
+
+Set these in `/etc/default/pbs-chunk-checker-web` (or pass the matching `--option` on the command line, see `--help`):
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `PBS_CC_WEB_LISTEN` | `0.0.0.0` | Address to bind |
+| `PBS_CC_WEB_PORT` | `8099` | TCP port |
+| `PBS_CC_WEB_INTERVAL_HOURS` | `24` | Hours between scans, `0` = manual only |
+| `PBS_CC_WEB_DATASTORES` | all | Comma-separated datastores to scan |
+| `PBS_CC_WEB_THREADS` | `2 × CPU cores (max 32)` | Parallel workers |
+| `PBS_CC_WEB_STALE_HOURS` | `48` | Age after which a backup group counts as stale |
+| `PBS_CC_WEB_DISK_WARN_PCT` / `PBS_CC_WEB_DISK_CRIT_PCT` | `85` / `95` | Filesystem usage thresholds |
+| `PBS_CC_WEB_ALLOW_MANUAL_SCAN` | `true` | Allow `POST /api/scan` and show “Scan now” |
+| `PBS_CC_WEB_SCAN_ON_START` | `true` | Scan at startup when the last result is older than the interval |
+
+### Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+The tests build a small fake datastore and use stand-ins for `proxmox-backup-manager` and `proxmox-backup-debug` from `tests/fake_pbs/`, so they run on any machine.
+
+---
+
 ## 🔄 Update (Releases)
 
 In the interactive menus, press `v` (Version) to see the current version. While opening this menu, the script checks in the background for a newer release on GitHub. If one is available, you will be offered to update automatically. The script downloads the latest `pbs_chunk_checker.py` and replaces the current file atomically (a `.bak` backup is kept next to it). Restart the script to use the new version.
