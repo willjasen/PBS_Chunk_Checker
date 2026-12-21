@@ -165,6 +165,13 @@ class WebServiceTest(unittest.TestCase):
         self.assertEqual(chunk[-1]["chunk_done"], chunk[-1]["chunk_total"])
         self.assertTrue(all(c["chunk_done"] <= c["chunk_total"] for c in chunk))
 
+    def test_configured_datastore_shows_before_first_scan(self):
+        fresh = tempfile.mkdtemp()
+        cfg = web.parse_args(["--state-dir", fresh, "--port", "0", "--datastore", "resicom-ds1"])
+        page = web.render_page(web.Scanner(cfg))
+        self.assertIn("resicom-ds1", page)
+        self.assertIn("Not scanned yet.", page)
+
     def test_http_endpoints(self):
         server = web.ThreadingHTTPServer(("127.0.0.1", 0), web.make_handler(self.scanner))
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -183,6 +190,7 @@ class WebServiceTest(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as cm:
                 urllib.request.urlopen(stop)
             self.assertEqual(cm.exception.code, 409)
+            cm.exception.close()
         finally:
             server.shutdown()
             server.server_close()

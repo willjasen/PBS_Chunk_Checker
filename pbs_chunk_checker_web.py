@@ -1090,6 +1090,13 @@ def render_page(scanner: Scanner) -> str:
                     w(f"<details><summary>{e(title)}</summary><ul>"
                       + "".join(f"<li><code>{e(x)}</code></li>" for x in d[key]) + "</ul></details>")
             w("</div>")
+    # Configured datastores that have no result yet still get a section, so the page
+    # shows them on first load and before their first scan.
+    shown = {d.get("name") for d in (data or {}).get("datastores", [])}
+    for name in cfg.datastores:
+        if name not in shown:
+            w(f"<div class='card'><h2>{e(name)} <span class='badge b-unknown'>unknown</span></h2>"
+              "<div class='muted'>Not scanned yet.</div></div>")
     w("<div class='muted'>“Referenced” is the deduplicated size of all chunks a group uses "
       "(what PBS_Chunk_Checker reports). “Only this group” is the space that would be freed "
       "after pruning the group and running garbage collection. "
