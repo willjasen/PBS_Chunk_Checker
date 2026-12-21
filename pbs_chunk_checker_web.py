@@ -883,6 +883,7 @@ td.tip{position:relative;cursor:help}td.tip:hover::after{content:attr(data-tip);
 ul.problems{margin:8px 0;padding-left:20px}button{font:inherit;padding:6px 14px;border-radius:8px;
 border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}button:disabled{opacity:.5;cursor:default}
 .bar{height:6px;background:var(--line);border-radius:3px;overflow:hidden;margin-top:4px}.bar>i{display:block;height:100%;background:var(--fg)}
+.ds-head{display:flex;justify-content:space-between;align-items:center;gap:12px}.ds-head h2{margin:0}
 details summary{cursor:pointer;color:var(--muted);margin-top:8px}code{font-size:12px}
 """
 
@@ -1070,8 +1071,8 @@ def render_page(scanner: Scanner) -> str:
 
         for d in data.get("datastores", []):
             t = d.get("totals", {})
-            w(f"<div class='card'><h2>{e(d['name'])} <span class='badge b-{e(d['status'])}'>"
-              f"{e(d['status'])}</span></h2>{ds_scan_button(scanner, d['name'])}")
+            w(f"<div class='card'><div class='ds-head'><h2>{e(d['name'])} <span class='badge b-{e(d['status'])}'>"
+              f"{e(d['status'])}</span></h2>{ds_scan_button(scanner, d['name'])}</div>")
             if d.get("path"):
                 w(f"<div class='muted'><code>{e(d['path'])}</code> · scanned in "
                   f"{e(fmt_duration(d.get('duration_seconds')))}</div>")
@@ -1125,8 +1126,8 @@ def render_page(scanner: Scanner) -> str:
     shown = {d.get("name") for d in (data or {}).get("datastores", [])}
     for name in cfg.datastores:
         if name not in shown:
-            w(f"<div class='card'><h2>{e(name)} <span class='badge b-unknown'>unknown</span></h2>"
-              f"{ds_scan_button(scanner, name)}<div class='muted'>Not scanned yet.</div></div>")
+            w(f"<div class='card'><div class='ds-head'><h2>{e(name)} <span class='badge b-unknown'>unknown</span></h2>"
+              f"{ds_scan_button(scanner, name)}</div><div class='muted'>Not scanned yet.</div></div>")
     w("<div class='muted'>“Referenced” is the deduplicated size of all chunks a group uses "
       "(what PBS_Chunk_Checker reports). “Only this group” is the space that would be freed "
       "after pruning the group and running garbage collection. "
