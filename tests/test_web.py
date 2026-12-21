@@ -140,6 +140,31 @@ class WebServiceTest(unittest.TestCase):
         self.assertEqual(scanner.latest(), previous)
         self.assertFalse(scanner.progress.snapshot().get("running"))
 
+    def test_progress_reports_index_and_chunk_counts(self):
+        updates = []
+        original_update = web.Progress.update
+
+        def record(progress, **kw):
+            updates.append(kw)
+            return original_update(progress, **kw)
+
+        # A fresh state directory has no group cache, so every group is read again.
+        fresh = tempfile.mkdtemp()
+        cfg = web.parse_args(["--state-dir", fresh, "--port", "0", "--threads", "4"])
+        scanner = web.Scanner(cfg)
+        web.Progress.update = record
+        try:
+            scanner.run_once(trigger="test")
+        finally:
+            web.Progress.update = original_update
+        index = [u for u in updates if "index_done" in u and u["index_total"]]
+        chunk = [u for u in updates if "chunk_done" in u]
+        self.assertTrue(index, "no index counter updates")
+        self.assertTrue(chunk, "no chunk counter updates")
+        self.assertEqual(index[-1]["index_done"], index[-1]["index_total"])
+        self.assertEqual(chunk[-1]["chunk_done"], chunk[-1]["chunk_total"])
+        self.assertTrue(all(c["chunk_done"] <= c["chunk_total"] for c in chunk))
+
     def test_http_endpoints(self):
         server = web.ThreadingHTTPServer(("127.0.0.1", 0), web.make_handler(self.scanner))
         threading.Thread(target=server.serve_forever, daemon=True).start()

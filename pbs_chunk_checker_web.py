@@ -297,6 +297,8 @@ class Progress:
     def update(self, **kw: Any) -> None:
         with self._lock:
             self._data.update(kw)
+            if "phase" in kw:
+                self._data["phase_started"] = time.time()
 
     def reset(self, **kw: Any) -> None:
         with self._lock:
@@ -316,7 +318,10 @@ class Progress:
 
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
-            return dict(self._data)
+            data = dict(self._data)
+        if "phase_started" in data:
+            data["phase_elapsed"] = fmt_duration(time.time() - data["phase_started"])
+        return data
 
 
 OWNER_BITS = 24
@@ -399,7 +404,7 @@ def scan_datastore(name: str, cfg: Config, progress: Progress,
             ns, btype, bid = loc
             label = (f"ns/{ns}/" if ns else "") + f"{btype}/{bid}"
             progress.update(datastore=name, group=label, group_index=gi + 1,
-                            group_total=len(groups), phase="indexes")
+                            group_total=len(groups), phase="indexes", index_done=0, index_total=0)
 
             snaps = snapshot_dirs(gpath)
             newest_ts = 0.0
@@ -428,7 +433,9 @@ def scan_datastore(name: str, cfg: Config, progress: Progress,
                 sizes = cached["sizes"]
                 progress.update(phase="unchanged")
             else:
-                for (digests, err), fpath in zip(pool.map(inspect_index, index_files), index_files):
+                for n, ((digests, err), fpath) in enumerate(
+                        zip(pool.map(inspect_index, index_files), index_files), 1):
+                    progress.update(index_done=n, index_total=len(index_files))
                     if err:
                         g_errors += 1
                         if len(error_examples) < 20:
@@ -447,7 +454,20 @@ def scan_datastore(name: str, cfg: Config, progress: Progress,
                 elif entry & OWNER_MASK != gi + 1:
                     chunk_map[key] = entry & ~OWNER_MASK
             to_stat = [d for d in new_digests if d not in sizes]
-            stat_map = dict(zip(to_stat, pool.map(stat_digest, to_stat)))
+            stat_map: Dict[str, Tuple[int, bool]] = {}
+            if to_stat:
+                # Like the CLI: count chunks summed so far and the unique size so far.
+                known = len(digest_counter) - len(to_stat)
+                to_stat_set = set(to_stat)
+                size_so_far = sum(packed >> OWNER_BITS for key, packed in chunk_map.items()
+                                  if key.hex() not in to_stat_set)
+                stat_futs = {pool.submit(stat_digest, d): d for d in to_stat}
+                for k, fut in enumerate(futures.as_completed(stat_futs), 1):
+                    d = stat_futs[fut]
+                    stat_map[d] = fut.result()
+                    size_so_far += stat_map[d][0]
+                    progress.update(chunk_done=known + k, chunk_total=len(digest_counter),
+                                    chunk_size=fmt_bytes(size_so_far))
             for d in new_digests:
                 size, missing = sizes[d] if d in sizes else stat_map[d]
                 chunk_map[bytes.fromhex(d)] = (size << OWNER_BITS) | (gi + 1)
@@ -868,6 +888,15 @@ document.addEventListener('click',function(e){
     else{b.disabled=true;fetch('api/scan',{method:'POST'});}
   }
 });
+function stageText(p){
+  if(p.phase==='indexes'&&p.index_total){
+    var ip=(p.index_done*100/p.index_total).toFixed(2);
+    return 'Index '+p.index_done+'/'+p.index_total+' ('+ip+'%) | '+(p.phase_elapsed||'');}
+  if(p.phase==='chunks'&&p.chunk_total){
+    var cp=(p.chunk_done*100/p.chunk_total).toFixed(2);
+    return 'Chunk '+p.chunk_done+'/'+p.chunk_total+' ('+cp+'%) | Size so far: '+(p.chunk_size||'0 B')+' | '+(p.phase_elapsed||'');}
+  return '';
+}
 function renderProgress(p){
   lastP=p;
   var btn=document.getElementById('scan');
@@ -881,6 +910,9 @@ function renderProgress(p){
     var head=el.querySelector('.scan-line');
     if(!head){el.textContent='';head=document.createElement('div');head.className='scan-line';el.appendChild(head);}
     head.textContent=t;
+    var stg=el.querySelector('.scan-stage');
+    if(!stg){stg=document.createElement('div');stg.className='scan-stage';head.parentNode.insertBefore(stg,head.nextSibling);}
+    stg.textContent=stageText(p);
     var done=p.completed||[];
     var det=el.querySelector('details.completed');
     if(!det){det=document.createElement('details');det.className='completed';det.open=!!window._detOpen;
