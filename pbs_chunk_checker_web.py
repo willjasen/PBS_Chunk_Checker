@@ -632,9 +632,19 @@ class Scanner:
                 with self._result_lock:
                     base = prev_map.get(current_ds["name"])
                     merged = dict(current_ds)
+                    # "Only this group" is only known once the whole datastore is
+                    # scanned, so mid-scan it keeps the last known value (or shows –).
+                    prev_groups = {g["label"]: g for g in (base or {}).get("groups", [])}
+                    cur_groups = []
+                    for g in current_ds.get("groups", []):
+                        g = dict(g)
+                        old = prev_groups.get(g["label"])
+                        g["exclusive_bytes"] = old["exclusive_bytes"] if old else None
+                        cur_groups.append(g)
+                    merged["groups"] = cur_groups
                     if base:
-                        done = {g["label"] for g in current_ds.get("groups", [])}
-                        merged["groups"] = current_ds.get("groups", []) + [
+                        done = {g["label"] for g in cur_groups}
+                        merged["groups"] = cur_groups + [
                             g for g in base.get("groups", []) if g["label"] not in done]
                         for key in ("totals", "disk", "path"):
                             if key not in merged and key in base:
