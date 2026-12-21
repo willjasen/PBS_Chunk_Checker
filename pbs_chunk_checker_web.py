@@ -28,6 +28,7 @@ import html
 import json
 import os
 import pickle
+import re
 import shutil
 import signal
 import subprocess
@@ -680,7 +681,8 @@ class Scanner:
 def fmt_bytes(n: Optional[int]) -> str:
     if n is None:
         return "–"
-    return pcc.human_readable_size(int(n))
+    # Put a space between the number and its unit, e.g. "231.8 GiB".
+    return re.sub(r"(\d)([KMGTPE]?iB|B)$", r"\1 \2", pcc.human_readable_size(int(n)))
 
 
 def fmt_duration(sec: Optional[float]) -> str:
