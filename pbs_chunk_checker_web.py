@@ -841,11 +841,11 @@ def display_label(label: str) -> str:
 
 
 def fmt_snapshot_cell(name: Optional[str], age_h: Optional[float]) -> str:
-    """Relative age ("3 hours ago"); the full UTC time shows on hover."""
+    """Relative age ("3 hours ago"); the full local time shows on hover."""
     if not name:
         return "<span class='muted'>none</span>"
     ts = snapshot_epoch(name)
-    when = datetime.fromtimestamp(ts, timezone.utc).strftime("%b %d, %Y %H:%M UTC") if ts else name
+    when = fmt_local(ts) if ts else name
     if age_h is None:
         ago = "unknown"
     elif age_h < 1:
@@ -859,15 +859,20 @@ def fmt_snapshot_cell(name: Optional[str], age_h: Optional[float]) -> str:
     return f"<span title='{html.escape(when)}'>{html.escape(ago)}</span>"
 
 
+def fmt_local(epoch: float) -> str:
+    """Unix time -> 'Dec 21, 2026 15:13 EST' in the server's timezone."""
+    return datetime.fromtimestamp(epoch).astimezone().strftime("%b %d, %Y %H:%M %Z")
+
+
 def fmt_timestamp(iso: Optional[str]) -> str:
-    """'2026-12-21T20:13:19+00:00' -> '21 Dec 2026, 20:13 UTC' (falls back to the input)."""
+    """'2026-12-21T20:13:19+00:00' -> '21 Dec 2026, 15:13 EST' in the server's timezone (falls back to the input)."""
     if not iso:
         return "–"
     try:
-        dt = datetime.fromisoformat(iso).astimezone(timezone.utc)
+        dt = datetime.fromisoformat(iso)
     except ValueError:
         return iso
-    return dt.strftime("%d %b %Y, %H:%M UTC")
+    return dt.astimezone().strftime("%d %b %Y, %H:%M %Z")
 
 
 def render_page(scanner: Scanner) -> str:
