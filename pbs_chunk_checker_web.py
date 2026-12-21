@@ -702,7 +702,7 @@ def fmt_when(iso: Optional[str]) -> str:
         when = datetime.fromisoformat(iso).astimezone()  # the server's local timezone
     except ValueError:
         return iso
-    return when.strftime("%b %-d, %Y %H:%M %Z")
+    return when.strftime("%b %-d, %Y %-I:%M %p %Z")
 
 
 def fmt_snapshot(name: Optional[str], age_h: Optional[float]) -> Tuple[str, str]:
@@ -711,7 +711,7 @@ def fmt_snapshot(name: Optional[str], age_h: Optional[float]) -> Tuple[str, str]
         return "none", ""
     try:
         when = datetime.strptime(name, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).astimezone()
-        full = when.strftime("%b %-d, %Y %H:%M %Z")
+        full = when.strftime("%b %-d, %Y %-I:%M %p %Z")
     except ValueError:
         full = name
     if age_h is None:
