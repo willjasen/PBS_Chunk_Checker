@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -116,109 +117,113 @@ class WebServiceTest(unittest.TestCase):
         self.assertEqual(again.latest()["status"], web.STATUS_CRITICAL)
         self.assertFalse(again._due())
 
-    def test_partial_updates_per_group(self):
-        seen = []
-        web.scan_datastore("store1", self.cfg, web.Progress(),
-                           on_update=lambda ds: seen.append(len(ds["groups"])))
-        self.assertEqual(seen, [1, 2, 3, 4, 5])
-
-    def test_partial_result_visible_while_running(self):
-        scanner = web.Scanner(self.cfg)
-        scanner.partial = {"status": web.STATUS_UNKNOWN, "datastores": [{"name": "x", "groups": []}]}
-        self.assertIs(scanner.current(), scanner.partial)
-        with scanner._run_lock:  # simulate a scan in progress
-            page = web.render_page(scanner)
-        self.assertIn("Scan in progress", page)
-        self.assertIn("<h2>x ", page)
-        scanner.partial = None
-        self.assertIs(scanner.current(), scanner.result)
-
-    def test_description_is_first_comment_line(self):
-        self.assertEqual(self.group("vm/100")["description"], "web server")
-        self.assertEqual(self.group("ct/200")["description"], "")
-
-    def test_first_line_helper(self):
-        self.assertEqual(web.first_line("\n  \nname here\nmore"), "name here")
-        self.assertEqual(web.first_line(None), "")
-
-    def test_event_payload_carries_page_content(self):
-        import json as _json
-        msg = web.sse_message(self.scanner).decode()
-        self.assertTrue(msg.startswith("event: content\ndata: "))
-        body = _json.loads(msg.split("data: ", 1)[1].rstrip("\n"))
-        self.assertIn("<h2>store1", body)
-        self.assertNotIn("<main>", body)
-        self.assertNotIn("id='progress'", body)
-
-    def test_progress_is_split_from_content(self):
-        content, prog = web.split_progress(web.render_main(self.scanner))
-        self.assertIn("id='progress'", prog)
-        self.assertNotIn("id='progress'", content)
-
-    def test_bump_increments_version(self):
-        scanner = web.Scanner(self.cfg)
-        before = scanner.version
-        scanner.progress.update(phase="x")
-        self.assertEqual(scanner.version, before + 1)
-
-    def test_unchanged_index_files_are_not_inspected_again(self):
-        first = web.scan_datastore("store1", self.cfg, web.Progress())
-        second = web.scan_datastore("store1", self.cfg, web.Progress())
-        t1, t2 = first["totals"], second["totals"]
-        self.assertEqual(t1["unique_bytes"], t2["unique_bytes"])
-        self.assertEqual(t2["index_errors"], t1["index_errors"])
-        # every readable index file came from the cache on the second scan
-        self.assertEqual(t2["index_cached"], t2["index_files"] - t2["index_errors"])
-
-    def test_index_cache_survives_restart(self):
-        saved = dict(web._INDEX_CACHE)
-        self.assertTrue(saved)
-        path = Path(self.cfg.state_dir) / "index_cache.json.gz"
-        web.save_index_cache(path)
-        web._INDEX_CACHE.clear()
-        web.load_index_cache(path)
-        self.assertEqual(set(web._INDEX_CACHE), set(saved))
-        for f, (mt, sz, d) in saved.items():
-            self.assertEqual(web._INDEX_CACHE[f], (mt, sz, d))
-
-    def test_second_scan_keeps_all_groups(self):
-        scanner = web.Scanner(self.cfg)
-        first = scanner.run_once(trigger="test")
-        seen = []
-        orig = scanner.bump
-        scanner.bump = lambda: (seen.append(scanner.partial), orig())
-        second = scanner.run_once(trigger="test")
-        scanner.bump = orig
-        self.assertEqual(len(second["datastores"][0]["groups"]), len(first["datastores"][0]["groups"]))
-        # while the rescan ran, the page never had fewer groups than the saved result
-        for partial in seen:
-            if partial:
-                self.assertGreaterEqual(len(partial["datastores"][0]["groups"]),
-                                        len(first["datastores"][0]["groups"]))
-
-    def test_no_timer_scan_at_start_when_disabled(self):
-        import copy
-        cfg = copy.copy(self.cfg)
-        cfg.scan_on_start = False
-        cfg.interval_hours = 1
-        scanner = web.Scanner(cfg)
-        scanner.result = None
-        self.assertFalse(scanner._due())  # no saved result, no startup scan
-        scanner._started -= 2 * 3600      # after the interval has passed, it is due
-        self.assertTrue(scanner._due())
-
-    def test_startup_scan_when_enabled_and_no_result(self):
-        import copy
-        cfg = copy.copy(self.cfg)
-        cfg.scan_on_start = True
-        cfg.interval_hours = 1
-        scanner = web.Scanner(cfg)
-        scanner.result = None
-        self.assertTrue(scanner._due())
-
     def test_unknown_datastore(self):
         r = web.scan_datastore("nope", self.cfg, web.Progress())
         self.assertEqual(r["status"], web.STATUS_CRITICAL)
+
+    def test_stop_scan_keeps_previous_result(self):
+        scanner = web.Scanner(self.cfg)
+        previous = scanner.latest()
+        original = web.scan_datastore
+
+        def stop_then_scan(name, cfg, progress, cache):
+            progress.request_cancel()  # stop requested while the scan runs
+            return original(name, cfg, progress, cache)
+
+        web.scan_datastore = stop_then_scan
+        try:
+            self.assertFalse(scanner.request_cancel())  # nothing running yet
+            self.assertEqual(scanner.run_once(trigger="test"), {})
+        finally:
+            web.scan_datastore = original
+        self.assertFalse(scanner.is_running())
+        self.assertEqual(scanner.latest(), previous)
+        self.assertFalse(scanner.progress.snapshot().get("running"))
+
+    def test_progress_reports_index_and_chunk_counts(self):
+        updates = []
+        original_update = web.Progress.update
+
+        def record(progress, **kw):
+            updates.append(kw)
+            return original_update(progress, **kw)
+
+        # A fresh state directory has no group cache, so every group is read again.
+        fresh = tempfile.mkdtemp()
+        cfg = web.parse_args(["--state-dir", fresh, "--port", "0", "--threads", "4"])
+        scanner = web.Scanner(cfg)
+        web.Progress.update = record
+        try:
+            scanner.run_once(trigger="test")
+        finally:
+            web.Progress.update = original_update
+        index = [u for u in updates if "index_done" in u and u["index_total"]]
+        chunk = [u for u in updates if "chunk_done" in u]
+        self.assertTrue(index, "no index counter updates")
+        self.assertTrue(chunk, "no chunk counter updates")
+        self.assertEqual(index[-1]["index_done"], index[-1]["index_total"])
+        self.assertEqual(chunk[-1]["chunk_done"], chunk[-1]["chunk_total"])
+        self.assertTrue(all(c["chunk_done"] <= c["chunk_total"] for c in chunk))
+
+    def test_configured_datastore_shows_before_first_scan(self):
+        fresh = tempfile.mkdtemp()
+        cfg = web.parse_args(["--state-dir", fresh, "--port", "0", "--datastore", "resicom-ds1"])
+        page = web.render_page(web.Scanner(cfg))
+        self.assertIn("resicom-ds1", page)
+        self.assertIn("Not scanned yet.", page)
+
+    def test_stop_keeps_finished_groups_cached(self):
+        fresh = tempfile.mkdtemp()
+        cfg = web.parse_args(["--state-dir", fresh, "--port", "0", "--threads", "4"])
+        scanner = web.Scanner(cfg)
+        original_update = web.Progress.update
+
+        def stop_in_second_group(progress, **kw):
+            # Ask for a stop once the second group starts reading its index files.
+            if kw.get("group_index") == 2 and kw.get("phase") == "indexes":
+                progress.request_cancel()
+            return original_update(progress, **kw)
+
+        web.Progress.update = stop_in_second_group
+        try:
+            self.assertEqual(scanner.run_once(trigger="test"), {})
+        finally:
+            web.Progress.update = original_update
+        cache = web.Scanner(cfg).group_cache
+        self.assertTrue(cache, "finished group was not cached")
+        self.assertIsNone(web.Scanner(cfg).latest())
+
+    def test_scan_one_datastore(self):
+        fresh = tempfile.mkdtemp()
+        cfg = web.parse_args(["--state-dir", fresh, "--port", "0", "--threads", "4"])
+        scanner = web.Scanner(cfg)
+        result = scanner.run_once(trigger="test", only=["store1"])
+        self.assertEqual([d["name"] for d in result["datastores"]], ["store1"])
+        self.assertIn("class='ds-scan' data-ds='store1'", web.render_page(scanner))
+
+    def test_relative_datastore_path_resolves_under_mnt_datastore(self):
+        self.assertEqual(pcc.resolve_datastore_path("resicom-usb1"), "/mnt/datastore/resicom-usb1")
+        self.assertEqual(pcc.resolve_datastore_path("/srv/pbs/ds1"), "/srv/pbs/ds1")
+
+    def test_disk_box_shows_before_any_scan(self):
+        fresh = tempfile.mkdtemp()
+        cfg = web.parse_args(["--state-dir", fresh, "--port", "0", "--datastore", "store1"])
+        page = web.render_page(web.Scanner(cfg))
+        self.assertIn("Disk used", page)
+        self.assertIn("Not scanned yet.", page)
+
+    def test_stale_chunk_store_error_is_cleared(self):
+        fresh = tempfile.mkdtemp()
+        stored = {"status": "critical", "finished_epoch": 1.0, "datastores": [
+            {"name": "store1", "status": "critical", "problems": ["Chunk store not found at /old/.chunks."],
+             "groups": [], "totals": {}}]}
+        Path(fresh, "last_scan.json").write_text(json.dumps(stored))
+        cfg = web.parse_args(["--state-dir", fresh, "--port", "0", "--datastore", "store1"])
+        scanner = web.Scanner(cfg)
+        d = scanner.latest()["datastores"][0]
+        self.assertEqual(d["problems"], [])
+        self.assertEqual(d["status"], "unknown")
+        self.assertEqual(scanner.latest()["status"], "unknown")
 
     def test_http_endpoints(self):
         server = web.ThreadingHTTPServer(("127.0.0.1", 0), web.make_handler(self.scanner))
@@ -234,6 +239,16 @@ class WebServiceTest(unittest.TestCase):
             self.assertIn('pbs_cc_datastore_missing_chunks{datastore="store1"} 1', metrics)
             req = urllib.request.Request(base + "/api/scan", method="POST")
             self.assertEqual(urllib.request.urlopen(req).status, 202)
+            bad = urllib.request.Request(base + "/api/scan?datastore=nope", method="POST")
+            with self.assertRaises(urllib.error.HTTPError) as bad_cm:
+                urllib.request.urlopen(bad)
+            self.assertEqual(bad_cm.exception.code, 400)
+            bad_cm.exception.close()
+            stop = urllib.request.Request(base + "/api/scan/stop", method="POST")
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(stop)
+            self.assertEqual(cm.exception.code, 409)
+            cm.exception.close()
         finally:
             server.shutdown()
             server.server_close()

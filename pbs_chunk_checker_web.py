@@ -24,18 +24,21 @@ __version__ = "0.1.0"
 
 import argparse
 import concurrent.futures as futures
-import gzip
 import html
 import json
 import os
+import pickle
 import re
 import shutil
 import signal
 import subprocess
 import sys
+import ssl
 import tempfile
 import threading
 import time
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http import HTTPStatus
@@ -188,94 +191,56 @@ def inspect_index(index_file: str) -> Tuple[Set[str], Optional[str]]:
     return set(), last_err or "unknown error"
 
 
-_GROUP_COMMENTS: Dict[Tuple[str, str], Dict[Tuple[str, str], str]] = {}
-# index file path -> (mtime_ns, size, digests). PBS index files are written once and
-# not changed afterwards, so an unchanged file is never inspected twice.
-_INDEX_CACHE: Dict[str, Tuple[int, int, Set[str]]] = {}
+API_TOKEN_FILE = os.environ.get("PBS_CC_WEB_API_TOKEN_FILE", "/etc/pbs-chunk-checker/api-token")
 
 
-def load_index_cache(path: Path) -> None:
-    """Load the saved index cache, so a restart does not inspect every file again."""
+def first_line(text: str, limit: int = 120) -> str:
+    stripped = (text or "").strip()
+    return stripped.splitlines()[0][:limit] if stripped else ""
+
+
+def fetch_group_comments(datastore: str, namespaces: Set[str]) -> Dict[Tuple[str, str, str], str]:
+    """First line of the newest snapshot's comment for each backup group, read from the local PBS API.
+
+    Returns an empty mapping when no API token file is configured."""
     try:
-        with gzip.open(path, "rt", encoding="utf-8") as fh:
-            data = json.load(fh)
-    except (OSError, ValueError):
-        return
-    for f, (mtime_ns, size, digests) in data.items():
-        _INDEX_CACHE[f] = (int(mtime_ns), int(size), set(digests))
-
-
-def save_index_cache(path: Path) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {f: [mt, sz, sorted(d)] for f, (mt, sz, d) in list(_INDEX_CACHE.items())}
-        with gzip.open(tmp, "wt", encoding="utf-8") as fh:
-            json.dump(payload, fh)
-        os.replace(tmp, path)
-    except OSError as exc:
-        log(f"Could not save the index cache: {exc}")
-
-
-def inspect_indexes_cached(
-    pool: futures.ThreadPoolExecutor, index_files: List[str]
-) -> Dict[str, Tuple[Set[str], Optional[str], bool]]:
-    """Return {path: (digests, error, from_cache)} for the given index files."""
-    out: Dict[str, Tuple[Set[str], Optional[str], bool]] = {}
-    todo: List[Tuple[str, int, int]] = []
-    for f in index_files:
+        token = Path(API_TOKEN_FILE).read_text(encoding="utf-8").strip()
+    except OSError:
+        return {}
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE  # the local API certificate is self-signed
+    out: Dict[Tuple[str, str, str], str] = {}
+    for ns in sorted(namespaces):
+        url = f"https://127.0.0.1:8007/api2/json/admin/datastore/{urllib.parse.quote(datastore)}/snapshots"
+        if ns:
+            url += "?" + urllib.parse.urlencode({"ns": ns})
+        req = urllib.request.Request(url, headers={"Authorization": token})
         try:
-            st = os.stat(f)
-        except OSError as exc:
-            out[f] = (set(), str(exc), False)
+            with urllib.request.urlopen(req, context=ctx, timeout=120) as resp:
+                rows = json.load(resp).get("data", [])
+        except Exception as exc:  # the description is optional; never fail the scan over it
+            log(f"Could not read snapshot comments for {datastore} ns={ns or 'root'}: {exc}")
             continue
-        hit = _INDEX_CACHE.get(f)
-        if hit and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
-            out[f] = (hit[2], None, True)
-        else:
-            todo.append((f, st.st_mtime_ns, st.st_size))
-    results = pool.map(inspect_index, [t[0] for t in todo])
-    for (f, mtime_ns, size), (digests, err) in zip(todo, results):
-        out[f] = (digests, err, False)
-        if err is None:
-            _INDEX_CACHE[f] = (mtime_ns, size, digests)
+        newest: Dict[Tuple[str, str, str], Tuple[Any, str]] = {}
+        for s in rows:
+            key = (ns, s.get("backup-type", ""), str(s.get("backup-id", "")))
+            when = s.get("backup-time", 0)
+            if key not in newest or when > newest[key][0]:
+                newest[key] = (when, first_line(s.get("comment") or ""))
+        for key, (_, comment) in newest.items():
+            out[key] = comment
     return out
 
 
-def first_line(text: Any) -> str:
-    """First non-empty line of a comment, as the PBS interface shows it in the list."""
-    for line in str(text or "").splitlines():
-        if line.strip():
-            return line.strip()
-    return ""
-
-
-def group_comments(datastore: str, namespace: str) -> Dict[Tuple[str, str], str]:
-    """Map (backup type, backup id) to the group comment for one namespace (cached).
-
-    The comment is the one PBS shows for the backup group itself, so this uses
-    the groups API rather than the snapshot list. Best effort: empty on error.
-    """
-    key = (datastore, namespace)
-    if key in _GROUP_COMMENTS:
-        return _GROUP_COMMENTS[key]
-    cmd = ["proxmox-backup-debug", "api", "get", f"/admin/datastore/{datastore}/groups",
-           "--output-format", "json"]
-    if namespace:
-        cmd += ["--ns", namespace]
-    result: Dict[Tuple[str, str], str] = {}
+def read_group_notes(group_path: Path) -> str:
+    """The free-text notes stored with a backup group, if any (first line, shortened)."""
     try:
-        cp = pcc.run_cmd(cmd, check=False, timeout=pcc.COMMAND_TIMEOUTS.get("debug_snapshots"))
-        payload: Any = json.loads(cp.stdout or "[]")
-    except (OSError, subprocess.SubprocessError, ValueError):
-        payload = []
-    items = payload.get("data") if isinstance(payload, dict) else payload
-    for item in items or []:
-        if isinstance(item, dict):
-            result[(str(item.get("backup-type", "")), str(item.get("backup-id", "")))] = \
-                first_line(item.get("comment"))
-    _GROUP_COMMENTS[key] = result
-    return result
+        text = (group_path / "notes").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+    line = text.splitlines()[0] if text else ""
+    return line[:120]
 
 
 def snapshot_epoch(name: str) -> float:
@@ -297,43 +262,100 @@ def snapshot_dirs(group_path: Path) -> List[Path]:
         return []
 
 
+class ScanCancelled(Exception):
+    """Raised inside a scan when a stop was requested between backup groups."""
+
+
 class Progress:
     """Thread-safe progress shared between the scanner and the web handlers."""
 
-    def __init__(self, on_change: Optional[Callable[[], None]] = None) -> None:
+    def __init__(self) -> None:
         self._lock = threading.Lock()
         self._data: Dict[str, Any] = {"running": False}
-        self._on_change = on_change
+        self._partial: Optional[Dict[str, Any]] = None
+        self._cancel = threading.Event()
+        self.group_saved: Optional[Callable[[], None]] = None
+
+    def request_cancel(self) -> None:
+        self._cancel.set()
+        self.update(cancelling=True)
+
+    def cancel_requested(self) -> bool:
+        return self._cancel.is_set()
+
+    def clear_cancel(self) -> None:
+        self._cancel.clear()
+
+    def set_partial(self, result: Optional[Dict[str, Any]]) -> None:
+        """The datastore result being built right now (groups so far), for the live page."""
+        with self._lock:
+            self._partial = result
+
+    def partial(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            return dict(self._partial, groups=list(self._partial.get("groups", []))) if self._partial else None
 
     def update(self, **kw: Any) -> None:
         with self._lock:
             self._data.update(kw)
-        if self._on_change:
-            self._on_change()
+            if "phase" in kw:
+                self._data["phase_started"] = time.time()
 
     def reset(self, **kw: Any) -> None:
         with self._lock:
             self._data = dict(kw)
-        if self._on_change:
-            self._on_change()
+
+    def add_completed(self, group: Dict[str, Any]) -> None:
+        """Record a finished backup group so the web page can show it live."""
+        entry = {
+            "label": group["label"],
+            "status": group["status"],
+            "referenced": fmt_bytes(group.get("referenced_bytes")),
+            "stale": group.get("stale", False),
+            "missing_chunks": group.get("missing_chunks", 0),
+        }
+        with self._lock:
+            self._data.setdefault("completed", []).append(entry)
 
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
-            return dict(self._data)
+            data = dict(self._data)
+        if "phase_started" in data:
+            elapsed = time.time() - data["phase_started"]
+            data["phase_elapsed"] = fmt_duration(elapsed)
+            # Estimated time left, from the rate so far in this stage (chunks already
+            # known from earlier groups are not counted, they take no time).
+            if data.get("phase") == "chunks" and "chunk_total" in data:
+                done = data.get("chunk_done", 0) - data.get("chunk_known", 0)
+                left = data["chunk_total"] - data.get("chunk_done", 0)
+            elif data.get("phase") == "indexes" and data.get("index_total"):
+                done = data.get("index_done", 0)
+                left = data["index_total"] - done
+            else:
+                done, left = 0, 0
+            if done > 0 and left > 0 and elapsed > 0:
+                data["phase_eta"] = fmt_duration(left * elapsed / done)
+        return data
 
 
 OWNER_BITS = 24
 OWNER_MASK = (1 << OWNER_BITS) - 1
 
 
-def scan_datastore(
-    name: str,
-    cfg: Config,
-    progress: Progress,
-    on_update: Optional[Callable[[Dict[str, Any]], None]] = None,
-) -> Dict[str, Any]:
+def file_stamp(path: str) -> Tuple[int, int]:
+    """Size and mtime of a file; (-1, -1) if it cannot be read."""
+    try:
+        st = os.stat(path)
+        return st.st_size, st.st_mtime_ns
+    except OSError:
+        return -1, -1
+
+
+def scan_datastore(name: str, cfg: Config, progress: Progress,
+                   group_cache: Optional[Dict[Tuple[str, str], Dict[str, Any]]] = None) -> Dict[str, Any]:
     """Scan one datastore and return its result dictionary."""
     started = time.time()
+    progress.update(completed=[])
     result: Dict[str, Any] = {
         "name": name,
         "started_at": utc_now_iso(),
@@ -364,13 +386,17 @@ def scan_datastore(
         result["problems"].append(f"Could not read filesystem usage: {exc}")
 
     groups = pcc.discover_guest_paths(ds_path)
+    group_namespaces: Set[str] = set()
+    for gpath in groups:
+        group_namespaces.add((pcc._extract_guest_location(ds_path, gpath) or ("", "", ""))[0])
+    comments = fetch_group_comments(name, group_namespaces)
     # digest (32 raw bytes) -> (size << OWNER_BITS) | owner, where owner is the
     # index + 1 of the only group using the chunk, or 0 once a second group uses it.
     # One packed int per chunk keeps memory low on datastores with millions of chunks.
     chunk_map: Dict[bytes, int] = {}
     missing_set: Set[bytes] = set()
     totals = {"index_files": 0, "snapshots": 0, "references": 0, "logical_bytes": 0,
-              "index_errors": 0, "index_cached": 0}
+              "index_errors": 0}
     missing_examples: List[str] = []
     error_examples: List[str] = []
     now = time.time()
@@ -386,12 +412,13 @@ def scan_datastore(
 
     with futures.ThreadPoolExecutor(max_workers=cfg.threads) as pool:
         for gi, gpath in enumerate(groups):
+            if progress.cancel_requested():
+                raise ScanCancelled()
             loc = pcc._extract_guest_location(ds_path, gpath) or ("", gpath.parent.name, gpath.name)
             ns, btype, bid = loc
             label = (f"ns/{ns}/" if ns else "") + f"{btype}/{bid}"
-            description = group_comments(name, ns).get((btype, bid), "")
             progress.update(datastore=name, group=label, group_index=gi + 1,
-                            group_total=len(groups), phase="indexes")
+                            group_total=len(groups), phase="indexes", index_done=0, index_total=0)
 
             snaps = snapshot_dirs(gpath)
             newest_ts = 0.0
@@ -407,20 +434,31 @@ def scan_datastore(
                     if f.name.endswith((".fidx", ".didx")):
                         index_files.append(str(f))
 
+            # A group whose index files are unchanged since the last scan is not read again.
+            stamp_sig = tuple((f,) + file_stamp(f) for f in sorted(index_files))
+            cached = group_cache.get((name, label)) if group_cache is not None else None
+            reuse = cached is not None and cached["sig"] == stamp_sig
             digest_counter: Dict[str, int] = {}
+            sizes: Dict[str, Tuple[int, bool]] = {}
             g_errors = 0
-            inspected = inspect_indexes_cached(pool, index_files)
-            for fpath in index_files:
-                digests, err, from_cache = inspected[fpath]
-                if from_cache:
-                    totals["index_cached"] += 1
-                if err:
-                    g_errors += 1
-                    if len(error_examples) < 20:
-                        error_examples.append(f"{fpath}: {err}")
-                    continue
-                for d in digests:
-                    digest_counter[d] = digest_counter.get(d, 0) + 1
+            if reuse:
+                digest_counter = cached["counter"]
+                g_errors = cached["errors"]
+                sizes = cached["sizes"]
+                progress.update(phase="unchanged")
+            else:
+                for n, ((digests, err), fpath) in enumerate(
+                        zip(pool.map(inspect_index, index_files), index_files), 1):
+                    progress.update(index_done=n, index_total=len(index_files))
+                    if progress.cancel_requested():
+                        raise ScanCancelled()
+                    if err:
+                        g_errors += 1
+                        if len(error_examples) < 20:
+                            error_examples.append(f"{fpath}: {err}")
+                        continue
+                    for d in digests:
+                        digest_counter[d] = digest_counter.get(d, 0) + 1
 
             progress.update(phase="chunks")
             new_digests = []
@@ -431,7 +469,27 @@ def scan_datastore(
                     new_digests.append(d)
                 elif entry & OWNER_MASK != gi + 1:
                     chunk_map[key] = entry & ~OWNER_MASK
-            for d, (size, missing) in zip(new_digests, pool.map(stat_digest, new_digests)):
+            to_stat = [d for d in new_digests if d not in sizes]
+            stat_map: Dict[str, Tuple[int, bool]] = {}
+            if to_stat:
+                # Like the CLI: count chunks summed so far and the unique size so far.
+                known = len(digest_counter) - len(to_stat)
+                to_stat_set = set(to_stat)
+                size_so_far = sum(packed >> OWNER_BITS for key, packed in chunk_map.items()
+                                  if key.hex() not in to_stat_set)
+                stat_futs = {pool.submit(stat_digest, d): d for d in to_stat}
+                for k, fut in enumerate(futures.as_completed(stat_futs), 1):
+                    if progress.cancel_requested():
+                        for pending in stat_futs:
+                            pending.cancel()
+                        raise ScanCancelled()
+                    d = stat_futs[fut]
+                    stat_map[d] = fut.result()
+                    size_so_far += stat_map[d][0]
+                    progress.update(chunk_done=known + k, chunk_total=len(digest_counter),
+                                    chunk_known=known, chunk_size=fmt_bytes(size_so_far))
+            for d in new_digests:
+                size, missing = sizes[d] if d in sizes else stat_map[d]
                 chunk_map[bytes.fromhex(d)] = (size << OWNER_BITS) | (gi + 1)
                 if missing:
                     missing_set.add(bytes.fromhex(d))
@@ -447,6 +505,16 @@ def scan_datastore(
             refs = sum(digest_counter.values())
             g_missing = sum(1 for d in digest_counter if bytes.fromhex(d) in missing_set) if missing_set else 0
 
+            if not reuse and group_cache is not None:
+                sizes = {}
+                for d in digest_counter:
+                    packed = chunk_map[bytes.fromhex(d)]
+                    sizes[d] = (packed >> OWNER_BITS, bytes.fromhex(d) in missing_set)
+                group_cache[(name, label)] = {"sig": stamp_sig, "counter": digest_counter,
+                                              "errors": g_errors, "sizes": sizes}
+                if progress.group_saved is not None:
+                    progress.group_saved()
+
             age_h = (now - newest_ts) / 3600.0 if newest_ts else None
             stale = age_h is None or age_h > cfg.stale_hours
             if g_missing:
@@ -458,7 +526,7 @@ def scan_datastore(
 
             result["groups"].append({
                 "label": label,
-                "description": description,
+                "description": comments.get((ns, btype, str(bid))) or read_group_notes(gpath),
                 "namespace": ns,
                 "type": btype,
                 "id": bid,
@@ -476,8 +544,8 @@ def scan_datastore(
                 "missing_chunks": g_missing,
                 "status": g_status,
             })
-            if on_update:
-                on_update(result)
+            progress.add_completed(result["groups"][-1])
+            progress.set_partial(result)
             totals["index_files"] += len(index_files)
             totals["snapshots"] += len(snaps)
             totals["references"] += refs
@@ -537,21 +605,41 @@ class Scanner:
 
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
+        self.progress = Progress()
+        self.progress.group_saved = self._save_cache
+        # Per-group results from the last scan, reused while a group's index files are unchanged.
+        self.cache_file = Path(cfg.state_dir) / "group_cache.pickle"
+        self.group_cache: Dict[Tuple[str, str], Dict[str, Any]] = self._load_cache()
         self._started = time.time()
-        # Bumped on every change; the event stream waits on it.
-        self.version = 0
-        self._changed = threading.Condition()
-        self.progress = Progress(on_change=self.bump)
         self._run_lock = threading.Lock()
         self._result_lock = threading.Lock()
         self._wake = threading.Event()
+        self._only: Optional[List[str]] = None  # datastores for the next manual scan, None = all
+        self._ds_paths: Dict[str, Optional[str]] = {}
         self._stop = threading.Event()
+        self._cancelled_at = 0.0
         self.state_file = Path(cfg.state_dir) / "last_scan.json"
         self.result: Optional[Dict[str, Any]] = self._load()
-        self.index_cache_file = Path(cfg.state_dir) / "index_cache.json.gz"
-        load_index_cache(self.index_cache_file)
-        # Result of the scan in progress, updated after every backup group.
-        self.partial: Optional[Dict[str, Any]] = None
+        self._clear_resolved_chunk_errors()
+
+    def _load_cache(self) -> Dict[Tuple[str, str], Dict[str, Any]]:
+        """Per-group results from the last scan, so a restart does not force a full re-read."""
+        try:
+            with self.cache_file.open("rb") as fh:
+                data = pickle.load(fh)
+            return data if isinstance(data, dict) else {}
+        except (OSError, pickle.PickleError, EOFError, AttributeError, ValueError):
+            return {}
+
+    def _save_cache(self) -> None:
+        try:
+            self.cache_file.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=str(self.cache_file.parent), prefix=".group_cache.")
+            with os.fdopen(fd, "wb") as fh:
+                pickle.dump(self.group_cache, fh, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp, self.cache_file)
+        except OSError as exc:
+            log(f"Could not save group cache: {exc}")
 
     def _load(self) -> Optional[Dict[str, Any]]:
         try:
@@ -570,29 +658,56 @@ class Scanner:
         except OSError as exc:
             log(f"Could not save scan result: {exc}")
 
+    def _clear_resolved_chunk_errors(self) -> None:
+        """Drop a stored "chunk store not found" error once the chunk store is there now.
+
+        Only the stale error is removed; a datastore left with no other results shows as
+        unknown until it is scanned. The saved result is rewritten so the page matches."""
+        data = self.result
+        if not data:
+            return
+        changed = False
+        for d in data.get("datastores", []):
+            stale = [p for p in d.get("problems", []) if p.startswith("Chunk store not found")]
+            if not stale:
+                continue
+            try:
+                path = pcc.get_datastore_path(d["name"])
+            except (Exception, SystemExit):
+                continue
+            if not (Path(path) / ".chunks").is_dir():
+                continue
+            d["problems"] = [p for p in d.get("problems", []) if not p.startswith("Chunk store not found")]
+            if not d["problems"] and not d.get("groups") and not d.get("totals"):
+                d["status"] = STATUS_UNKNOWN
+            changed = True
+            log(f"Cleared stale chunk store error for {d['name']}; chunk store found at {path}")
+        if changed:
+            data["status"] = worst_status(*(d.get("status", STATUS_UNKNOWN) for d in data.get("datastores", []))) \
+                if data.get("datastores") else data.get("status", STATUS_UNKNOWN)
+            self._save(data)
+
     def latest(self) -> Optional[Dict[str, Any]]:
         with self._result_lock:
             return self.result
 
-    def bump(self) -> None:
-        """Signal every open event stream that the page content may have changed."""
-        with self._changed:
-            self.version += 1
-            self._changed.notify_all()
-
-    def current(self) -> Optional[Dict[str, Any]]:
-        """Partial result while a scan runs, otherwise the latest finished result."""
-        with self._result_lock:
-            return self.partial or self.result
-
     def is_running(self) -> bool:
         return self._run_lock.locked()
 
-    def request_scan(self) -> bool:
-        """Ask the background thread to scan now. Returns False if already running."""
+    def request_scan(self, only: Optional[List[str]] = None) -> bool:
+        """Ask the background thread to scan now (only the given datastores, if any).
+        Returns False if a scan is already running."""
         if self.is_running():
             return False
+        self._only = list(only) if only else None
         self._wake.set()
+        return True
+
+    def request_cancel(self) -> bool:
+        """Ask the running scan to stop after its current backup group. Returns False if none is running."""
+        if not self.is_running():
+            return False
+        self.progress.request_cancel()
         return True
 
     def stop(self) -> None:
@@ -600,89 +715,71 @@ class Scanner:
         self._wake.set()
 
     def _due(self) -> bool:
-        """True when a timer scan should start.
-
-        With scan_on_start, a missing or old result is due at once. Without it,
-        the timer counts from the last result or from service start, whichever is
-        later, so nothing scans just because the service started.
-        """
         if self.cfg.interval_hours <= 0:
             return False
         latest = self.latest()
         has_result = bool(latest and "finished_epoch" in latest)
+        # With scan_on_start and no saved result, a scan is due at once.
         if not has_result and self.cfg.scan_on_start:
             return True
-        base = latest["finished_epoch"] if has_result else self._started
-        if not self.cfg.scan_on_start:
-            base = max(base, self._started)
-        return time.time() - base >= self.cfg.interval_hours * 3600
+        # Count from the last finished scan, or from startup when there is none yet,
+        # so a restart never triggers a scan straight away.
+        last = latest["finished_epoch"] if has_result else self._started
+        # A stopped scan does not count as finished, but it must not make a new one due at once.
+        last = max(last, self._cancelled_at)
+        return time.time() - last >= self.cfg.interval_hours * 3600
 
     def loop(self) -> None:
+        self._started = time.time()
+        first = True
         while not self._stop.is_set():
             manual = self._wake.is_set()
             self._wake.clear()
-            if manual or self._due():
-                self.run_once(trigger="manual" if manual else "schedule")
+            if manual or (self._due() and (not first or self.cfg.scan_on_start)):
+                only = self._only if manual else None
+                self._only = None
+                self.run_once(trigger="manual" if manual else "schedule", only=only)
+            first = False
             self._wake.wait(timeout=60)
 
-    def run_once(self, trigger: str = "manual") -> Dict[str, Any]:
+    def run_once(self, trigger: str = "manual", only: Optional[List[str]] = None) -> Dict[str, Any]:
         with self._run_lock:
             started = time.time()
             self.progress.reset(running=True, started_at=utc_now_iso(), trigger=trigger,
                                 phase="listing datastores")
             log(f"Scan started ({trigger})")
-            names = self.cfg.datastores or pcc.list_datastores()
-            ds_results: List[Dict[str, Any]] = []
-            # Results from the last complete scan stay on the page until each
-            # group is scanned again, so a scan never blanks out saved data.
-            prev_map = {d["name"]: d for d in (self.result or {}).get("datastores", [])}
-
-            def publish(current_ds: Dict[str, Any]) -> None:
-                with self._result_lock:
-                    base = prev_map.get(current_ds["name"])
-                    merged = dict(current_ds)
-                    # "Only this group" is only known once the whole datastore is
-                    # scanned, so mid-scan it keeps the last known value (or shows –).
-                    prev_groups = {g["label"]: g for g in (base or {}).get("groups", [])}
-                    cur_groups = []
-                    for g in current_ds.get("groups", []):
-                        g = dict(g)
-                        old = prev_groups.get(g["label"])
-                        g["exclusive_bytes"] = old["exclusive_bytes"] if old else None
-                        cur_groups.append(g)
-                    merged["groups"] = cur_groups
-                    if base:
-                        done = {g["label"] for g in cur_groups}
-                        merged["groups"] = cur_groups + [
-                            g for g in base.get("groups", []) if g["label"] not in done]
-                        for key in ("totals", "disk", "path"):
-                            if key not in merged and key in base:
-                                merged[key] = base[key]
-                        merged["status"] = base.get("status", STATUS_UNKNOWN)
-                    finished = {d["name"] for d in ds_results}
-                    rest = [prev_map[n] for n in names
-                            if n not in finished and n != current_ds["name"] and n in prev_map]
-                    self.partial = {
-                        "status": STATUS_UNKNOWN,
-                        "trigger": trigger,
-                        "started_at": datetime.fromtimestamp(started, timezone.utc)
-                        .replace(microsecond=0).isoformat(),
-                        "problems": [],
-                        "datastores": ds_results + [merged] + rest,
-                    }
-                self.bump()
-
+            self.progress.clear_cancel()
+            names = only or self.cfg.datastores or pcc.list_datastores()
+            ds_results = []
+            cancelled = False
             for i, name in enumerate(names):
+                if self.progress.cancel_requested():
+                    cancelled = True
+                    break
                 self.progress.update(datastore=name, datastore_index=i + 1,
                                      datastore_total=len(names))
                 try:
-                    ds_results.append(
-                        scan_datastore(name, self.cfg, self.progress, on_update=publish))
+                    ds_results.append(scan_datastore(name, self.cfg, self.progress, self.group_cache))
+                except ScanCancelled:
+                    cancelled = True
+                    break
                 except Exception as exc:  # keep the service alive on unexpected errors
                     log(f"Scan of datastore {name} failed: {exc!r}")
                     ds_results.append({"name": name, "status": STATUS_CRITICAL,
                                        "problems": [f"Scan failed: {exc}"], "groups": []})
                 log(f"Datastore {name}: {ds_results[-1]['status']}")
+            if cancelled:
+                # Keep the previous saved result; the groups cached so far are reused next time.
+                self._cancelled_at = time.time()
+                self._save_cache()
+                self.progress.set_partial(None)
+                self.progress.reset(running=False)
+                log("Scan stopped on request; the previous result is kept")
+                return {}
+            if only:
+                rescanned = set(names)
+                kept = [d for d in (self.result or {}).get("datastores", []) if d.get("name") not in rescanned]
+                ds_results = kept + ds_results
             problems = []
             if not names:
                 problems.append("No datastores found (is this a Proxmox Backup Server?).")
@@ -700,11 +797,11 @@ class Scanner:
                 "problems": problems,
                 "datastores": ds_results,
             }
-            save_index_cache(self.index_cache_file)
             with self._result_lock:
                 self.result = data
-                self.partial = None
             self._save(data)
+            self._save_cache()
+            self.progress.set_partial(None)
             self.progress.reset(running=False)
             log(f"Scan finished: {overall} in {data['duration_seconds']}s")
             return data
@@ -715,16 +812,47 @@ class Scanner:
 # =============================================================================
 
 def fmt_bytes(n: Optional[int]) -> str:
-    """Human-readable size with a space before the unit, e.g. '231.8 GiB'."""
     if n is None:
         return "–"
-    return re.sub(r"(\d)([A-Za-z])", r"\1 \2", pcc.human_readable_size(int(n)), count=1)
+    # Put a space between the number and its unit, e.g. "231.8 GiB".
+    return re.sub(r"(\d)([KMGTPE]?iB|B)$", r"\1 \2", pcc.human_readable_size(int(n)))
 
 
 def fmt_duration(sec: Optional[float]) -> str:
     if sec is None:
         return "–"
     return pcc.format_elapsed(float(sec))
+
+
+def fmt_when(iso: Optional[str]) -> str:
+    """'2026-12-21T20:13:19+00:00' -> 'Dec 21, 2026 20:13 UTC'."""
+    if not iso:
+        return "–"
+    try:
+        when = datetime.fromisoformat(iso).astimezone()  # the server's local timezone
+    except ValueError:
+        return iso
+    return when.strftime("%b %-d, %Y %-I:%M %p %Z")
+
+
+def fmt_snapshot(name: Optional[str], age_h: Optional[float]) -> Tuple[str, str]:
+    """(relative age, full time) of the newest snapshot, e.g. ('3 hours ago', 'Dec 21, 2026 17:00 UTC')."""
+    if not name:
+        return "none", ""
+    try:
+        when = datetime.strptime(name, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).astimezone()
+        full = when.strftime("%b %-d, %Y %-I:%M %p %Z")
+    except ValueError:
+        full = name
+    if age_h is None:
+        return full, full
+    if age_h < 1:
+        ago = "less than an hour ago"
+    elif age_h < 48:
+        ago = f"{round(age_h):d} hours ago"
+    else:
+        ago = f"{round(age_h / 24)} days ago"
+    return ago, full
 
 
 def prometheus_metrics(scanner: Scanner) -> str:
@@ -798,86 +926,205 @@ font-size:12px;text-transform:uppercase;letter-spacing:.04em}
 .tile span{color:var(--muted);font-size:12px}
 table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left}
 th{color:var(--muted);font-weight:600;cursor:pointer;user-select:none;white-space:nowrap}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+td.v-ok{color:#3fb950}td.v-bad{color:#f85149;font-weight:600}
+td.tip{position:relative;cursor:help}td.tip:hover::after{content:attr(data-tip);position:absolute;left:0;top:100%;z-index:10;background:#2d333b;color:#e6edf3;border:1px solid #444c56;border-radius:6px;padding:4px 8px;white-space:nowrap;font-size:12px;pointer-events:none}
 ul.problems{margin:8px 0;padding-left:20px}button{font:inherit;padding:6px 14px;border-radius:8px;
 border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}button:disabled{opacity:.5;cursor:default}
 .bar{height:6px;background:var(--line);border-radius:3px;overflow:hidden;margin-top:4px}.bar>i{display:block;height:100%;background:var(--fg)}
+.ds-head{display:flex;justify-content:space-between;align-items:center;gap:12px}.ds-head h2{margin:0}
 details summary{cursor:pointer;color:var(--muted);margin-top:8px}code{font-size:12px}
-td.ok{color:var(--ok);font-weight:600}td.bad{color:var(--critical);font-weight:600}
 """
 
 PAGE_JS = """
-function bind(){
-  document.querySelectorAll('table.sortable').forEach(function(t){
+var lastP=null;
+document.addEventListener('toggle',function(e){if(e.target&&e.target.matches&&e.target.matches('details.completed'))window._detOpen=e.target.open;},true);
+function setLive(msg){var s=document.getElementById('live');if(s)s.textContent=msg;}
+function initSortable(root){
+  root.querySelectorAll('table.sortable').forEach(function(t){
     t.querySelectorAll('th').forEach(function(th,i){th.addEventListener('click',function(){
       var rows=Array.from(t.tBodies[0].rows),asc=th.dataset.dir!=='asc';
       t.querySelectorAll('th').forEach(function(x){delete x.dataset.dir});th.dataset.dir=asc?'asc':'desc';
       rows.sort(function(a,b){var x=a.cells[i].dataset.v||a.cells[i].textContent,y=b.cells[i].dataset.v||b.cells[i].textContent;
         var nx=parseFloat(x),ny=parseFloat(y);var c=(!isNaN(nx)&&!isNaN(ny))?nx-ny:x.localeCompare(y);return asc?c:-c});
       rows.forEach(function(r){t.tBodies[0].appendChild(r)});});});});
-  var btn=document.getElementById('scan');
-  if(btn){btn.addEventListener('click',function(){btn.disabled=true;fetch('api/scan',{method:'POST'});});}
 }
-var lastProgress='';
-bind();
-var es=new EventSource('api/events');
-es.addEventListener('content',function(ev){
-  var m=document.querySelector('main');
-  m.innerHTML=JSON.parse(ev.data);
-  if(lastProgress){m.insertAdjacentHTML('afterbegin',lastProgress);}
-  bind();
+initSortable(document);
+document.addEventListener('click',function(e){
+  var db=e.target.closest?e.target.closest('.ds-scan'):null;
+  if(db&&!db.disabled){db.disabled=true;fetch('api/scan?datastore='+encodeURIComponent(db.dataset.ds),{method:'POST'});return;}
+  var b=e.target.closest?e.target.closest('#scan'):null;
+  if(b&&!b.disabled){
+    if(b.dataset.running==='1'){b.disabled=true;b.textContent='Stopping...';fetch('api/scan/stop',{method:'POST'});}
+    else{b.disabled=true;fetch('api/scan',{method:'POST'});}
+  }
 });
-es.addEventListener('progress',function(ev){
-  lastProgress=JSON.parse(ev.data);
-  var el=document.getElementById('progress');
-  if(el){el.outerHTML=lastProgress;}
-  else{document.querySelector('main').insertAdjacentHTML('afterbegin',lastProgress);}
-});
+function mixBlueGreen(f){
+  var a=[59,130,246],b=[34,197,94];
+  var c=a.map(function(v,i){return Math.round(v+(b[i]-v)*f);});
+  return 'rgb('+c[0]+','+c[1]+','+c[2]+')';
+}
+function stageBar(p){
+  var done=0,total=0;
+  if(p.phase==='indexes'&&p.index_total){done=p.index_done;total=p.index_total;}
+  else if(p.phase==='chunks'&&p.chunk_total){done=p.chunk_done;total=p.chunk_total;}
+  return total?{done:done,total:total,f:done/total}:null;
+}
+function stageText(p){
+  if(p.phase==='indexes'&&p.index_total){
+    var ip=(p.index_done*100/p.index_total).toFixed(2);
+    return 'Index '+p.index_done+'/'+p.index_total+' ('+ip+'%) | '+(p.phase_elapsed||'')+(p.phase_eta?' | about '+p.phase_eta+' left':'');}
+  if(p.phase==='chunks'&&p.chunk_total){
+    var cp=(p.chunk_done*100/p.chunk_total).toFixed(2);
+    return 'Chunk '+p.chunk_done+'/'+p.chunk_total+' ('+cp+'%) | Size so far: '+(p.chunk_size||'0 B')+' | '+(p.phase_elapsed||'')+(p.phase_eta?' | about '+p.phase_eta+' left':'');}
+  return '';
+}
+function renderProgress(p){
+  lastP=p;
+  document.querySelectorAll('.ds-scan').forEach(function(x){x.disabled=!!p.running;});
+  var btn=document.getElementById('scan');
+  if(btn){
+    if(p.running){btn.dataset.running='1';btn.textContent=p.cancelling?'Stopping...':'Stop scan';btn.disabled=!!p.cancelling;}
+    else{btn.dataset.running='0';btn.textContent='Scan now';btn.disabled=false;}
+  }
+  var el=document.getElementById('progress');if(!el)return;
+  if(p.running){
+    var t='Scanning';if(p.datastore)t+=' '+p.datastore;if(p.group_total)t+=' \\u2014 group '+p.group_index+'/'+p.group_total+' ('+p.group.replace(/^ns\\//,'')+', '+p.phase+')';
+    var head=el.querySelector('.scan-line');
+    if(!head){el.textContent='';head=document.createElement('div');head.className='scan-line';el.appendChild(head);}
+    head.textContent=t;
+    var stg=el.querySelector('.scan-stage');
+    if(!stg){stg=document.createElement('div');stg.className='scan-stage';head.parentNode.insertBefore(stg,head.nextSibling);}
+    stg.textContent='';
+    var sb=stageBar(p);
+    if(sb){
+      var col=mixBlueGreen(sb.f);
+      var lab=document.createElement('div');lab.className='scan-label';
+      lab.textContent=stageText(p);lab.style.color=col;
+      var track=document.createElement('div');track.className='bar scan-bar';
+      var fill=document.createElement('i');fill.style.width=(sb.f*100).toFixed(2)+'%';fill.style.background=col;
+      track.appendChild(fill);
+      stg.appendChild(lab);stg.appendChild(track);
+    }
+    var done=p.completed||[];
+    var det=el.querySelector('details.completed');
+    if(!det){det=document.createElement('details');det.className='completed';det.open=!!window._detOpen;
+      var sm=document.createElement('summary');det.appendChild(sm);
+      var ul0=document.createElement('ul');ul0.className='problems';det.appendChild(ul0);
+      el.appendChild(det);}
+    det.hidden=done.length===0;
+    var pctTxt=p.group_total?' of '+p.group_total+' ('+Math.round(done.length*100/p.group_total)+'%)':'';
+    det.querySelector('summary').textContent='Completed groups: '+done.length+pctTxt;
+    var ul=det.querySelector('ul');ul.textContent='';
+    done.slice().reverse().forEach(function(g){var li=document.createElement('li');
+      li.textContent=g.label.replace(/^ns\\//,'')+': '+g.status+' ('+g.referenced+' referenced'+(g.stale?', stale':'')+(g.missing_chunks?', '+g.missing_chunks+' missing chunks':'')+')';
+      ul.appendChild(li);});
+    el.hidden=false;window._wasRunning=true;
+  } else {
+    el.hidden=true;
+    if(window._wasRunning){window._wasRunning=false;refreshResults();}
+  }
+}
+function refreshResults(){
+  fetch('./',{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.text()}).then(function(h){
+    var doc=new DOMParser().parseFromString(h,'text/html');
+    var od=document.querySelector('details.completed');if(od)window._detOpen=od.open;
+    var nm=doc.querySelector('main'),om=document.querySelector('main');
+    if(nm&&om){om.replaceWith(nm);initSortable(document);}
+    if(lastP)renderProgress(lastP);
+  }).catch(function(){setLive('Could not refresh results; reload the page');});
+}
+if(window.EventSource){
+  var es=new EventSource('api/events');
+  es.onmessage=function(e){var p;try{p=JSON.parse(e.data)}catch(x){return}
+    renderProgress(p);
+    var n=(p.completed||[]).length;
+    if(p.running&&n!==window._lastN){window._lastN=n;refreshResults();}
+    if(!p.running)window._lastN=-1;};
+  es.onerror=function(){setLive('Live updates paused, reconnecting…');};
+}
 """
 
 
-def display_label(label: str) -> str:
-    """Drop the 'ns' markers from a group label: ns/a/ns/b/vm/100 -> a/b/vm/100."""
-    return "/".join(part for part in label.split("/") if part != "ns")
+def live_view(data: Optional[Dict[str, Any]], partial: Dict[str, Any]) -> Dict[str, Any]:
+    """The last saved result with groups re-scanned so far shown with their new values.
 
-
-def fmt_snapshot_cell(name: Optional[str], age_h: Optional[float]) -> str:
-    """Relative age ("3 hours ago"); the full local time shows on hover."""
-    if not name:
-        return "<span class='muted'>none</span>"
-    ts = snapshot_epoch(name)
-    when = fmt_local(ts) if ts else name
-    if age_h is None:
-        ago = "unknown"
-    elif age_h < 1:
-        ago = "less than an hour ago"
-    elif age_h < 48:
-        hours = round(age_h)
-        ago = f"{hours} hour{'s' if hours != 1 else ''} ago"
+    Groups not yet re-scanned keep their last values, and the last totals stay visible,
+    so nothing disappears while a scan runs."""
+    base = dict(data) if data else {"status": STATUS_UNKNOWN, "problems": [], "datastores": []}
+    base["live"] = True
+    old = next((d for d in base.get("datastores", []) if d.get("name") == partial.get("name")), None)
+    # Exclusive sizes need the whole datastore, so they stay blank until the scan finishes.
+    new_groups = [dict(g, exclusive_bytes=None) for g in partial.get("groups", [])]
+    if old:
+        done = {g["label"] for g in new_groups}
+        kept = [g for g in old.get("groups", []) if g.get("label") not in done]
+        rows = dict(old, groups=new_groups + kept, live=True)
     else:
-        days = round(age_h / 24)
-        ago = f"{days} days ago"
-    return f"<span title='{html.escape(when)}'>{html.escape(ago)}</span>"
+        rows = dict(partial, status=STATUS_UNKNOWN, problems=[], totals={}, live=True, groups=new_groups)
+    base["datastores"] = [d for d in base.get("datastores", []) if d.get("name") != partial.get("name")] + [rows]
+    return base
 
 
-def fmt_local(epoch: float) -> str:
-    """Unix time -> 'Dec 21, 2026 15:13 EST' in the server's timezone."""
-    return datetime.fromtimestamp(epoch).astimezone().strftime("%b %d, %Y %I:%M %p %Z")
-
-
-def fmt_timestamp(iso: Optional[str]) -> str:
-    """'2026-12-21T20:13:19+00:00' -> '21 Dec 2026, 15:13 EST' in the server's timezone (falls back to the input)."""
-    if not iso:
-        return "–"
+def live_disk(scanner: Scanner, name: str) -> Optional[Dict[str, Any]]:
+    """Filesystem usage of a datastore read now, so the box shows before any scan."""
+    if name not in scanner._ds_paths:
+        try:
+            scanner._ds_paths[name] = pcc.get_datastore_path(name)
+        except (Exception, SystemExit):
+            scanner._ds_paths[name] = None
+    path = scanner._ds_paths[name]
+    if not path:
+        return None
     try:
-        dt = datetime.fromisoformat(iso)
-    except ValueError:
-        return iso
-    return dt.astimezone().strftime("%d %b %Y, %I:%M %p %Z")
+        du = shutil.disk_usage(path)
+    except OSError:
+        return None
+    return {"total": du.total, "used": du.used, "free": du.free,
+            "used_pct": round(du.used / du.total * 100.0, 2) if du.total else 0.0}
+
+
+def configured_path(name: str) -> str:
+    """The on-disk path of a configured datastore, or '' if it cannot be resolved."""
+    try:
+        return str(pcc.get_datastore_path(name))
+    except (Exception, SystemExit):  # the checker exits when a datastore cannot be found
+        return ""
+
+
+def disk_color(pct: float) -> str:
+    """Green at 0%, yellow at 50%, red at 100% (the fill colour of the disk-used bar)."""
+    stops = [(0.0, (34, 197, 94)), (50.0, (234, 179, 8)), (100.0, (239, 68, 68))]
+    pct = max(0.0, min(100.0, pct))
+    for (p0, c0), (p1, c1) in zip(stops, stops[1:]):
+        if pct <= p1:
+            f = (pct - p0) / (p1 - p0)
+            r, g, b = (round(a + (b_ - a) * f) for a, b_ in zip(c0, c1))
+            return f"rgb({r},{g},{b})"
+    return "rgb(239,68,68)"
+
+
+def disk_tile(disk: Dict[str, Any]) -> str:
+    e = html.escape
+    pct = min(100, disk['used_pct'])
+    return (f"<div class='tile'><b style='color:{disk_color(pct)}'>{disk['used_pct']}%</b><span>Disk used · "
+            f"{e(fmt_bytes(disk['used']))} of {e(fmt_bytes(disk['total']))}</span>"
+            f"<div class='bar'><i style='width:{pct}%;background:{disk_color(pct)}'></i></div></div>")
+
+
+def ds_scan_button(scanner: Scanner, name: str) -> str:
+    """A Scan now button for one datastore section (empty when manual scans are disabled)."""
+    if not scanner.cfg.allow_manual_scan:
+        return ""
+    disabled = " disabled" if scanner.is_running() else ""
+    return f"<button class='ds-scan' data-ds='{html.escape(name)}'{disabled}>Scan now</button>"
 
 
 def render_page(scanner: Scanner) -> str:
     e = html.escape
-    data = scanner.current()
+    data = scanner.latest()
+    partial = scanner.progress.partial() if scanner.is_running() else None
+    if partial:
+        data = live_view(data, partial)
     cfg = scanner.cfg
     out: List[str] = []
     w = out.append
@@ -888,17 +1135,16 @@ def render_page(scanner: Scanner) -> str:
     w("<header><div><h1>PBS datastore status</h1>")
     w(f"<div class='muted'>{host} · checker {e(pcc.__version__)} · service {e(__version__)}</div></div><div>")
     if cfg.allow_manual_scan:
-        w(f"<button id='scan'{' disabled' if scanner.is_running() else ''}>Scan now</button>")
+        running = scanner.is_running()
+        w(f"<button id='scan' data-running='{'1' if running else '0'}'>{'Stop scan' if running else 'Scan now'}</button>")
     w("</div></header>")
-    prog = scanner.progress.snapshot()
-    prog_text = ""
-    if prog.get("running"):
-        prog_text = f"Scanning {prog.get('datastore', '')}"
-        if prog.get("group_total"):
-            prog_text += (f" — group {prog.get('group_index')}/{prog.get('group_total')} "
-                          f"({display_label(str(prog.get('group', '')))}, {prog.get('phase', '')})")
-    w(f"<div id='progress' class='card muted'{'' if prog_text else ' hidden'}>{e(prog_text)}</div>")
+    w("<div id='progress' class='card muted' hidden></div>")
+    w("<div id='live' class='muted'></div>")
 
+    # A saved result only counts as a finished scan if a datastore in it finished
+    # (a scan that failed or was stopped before any datastore finished does not).
+    if data and not any(d.get("finished_at") for d in data.get("datastores", [])) and not data.get("live"):
+        data = None
     if not data:
         w("<div class='card'><div class='hero'><span class='badge b-unknown'>unknown</span>"
           "<div>No scan has finished yet. The first scan runs at startup and can take a long time "
@@ -906,11 +1152,10 @@ def render_page(scanner: Scanner) -> str:
     else:
         st = data["status"]
         w(f"<div class='card'><div class='hero'><span class='badge b-{e(st)}'>{e(st)}</span><div>")
-        if scanner.is_running():
-            w(f"<b>Scan in progress</b><div class='muted'>Started {e(fmt_timestamp(data.get('started_at')))}; "
-              "each backup group appears here as soon as it is done")
+        if data.get("live"):
+            w("<b>Overall status</b><div class='muted'>Scan in progress: groups appear as they complete")
         else:
-            w(f"<b>Overall status</b><div class='muted'>Last scan finished {e(fmt_timestamp(data['finished_at']))} "
+            w(f"<b>Overall status</b><div class='muted'>Last scan finished {e(fmt_when(data['finished_at']))} "
               f"(took {e(fmt_duration(data.get('duration_seconds')))}, {e(data.get('trigger', ''))})")
         if cfg.interval_hours > 0:
             w(f" · scans every {cfg.interval_hours:g} h")
@@ -924,11 +1169,12 @@ def render_page(scanner: Scanner) -> str:
 
         for d in data.get("datastores", []):
             t = d.get("totals", {})
-            w(f"<div class='card'><h2>{e(d['name'])} <span class='badge b-{e(d.get('status', STATUS_UNKNOWN))}'>"
-              f"{e(d.get('status', STATUS_UNKNOWN))}</span></h2>")
+            w(f"<div class='card'><div class='ds-head'><h2>{e(d['name'])} <span class='badge b-{e(d['status'])}'>"
+              f"{e(d['status'])}</span></h2>{ds_scan_button(scanner, d['name'])}</div>")
             if d.get("path"):
-                w(f"<div class='muted'><code>{e(d['path'])}</code> · scanned in "
-                  f"{e(fmt_duration(d.get('duration_seconds')))}</div>")
+                took = (f" · scanned in {e(fmt_duration(d['duration_seconds']))}"
+                        if d.get("duration_seconds") is not None else "")
+                w(f"<div class='muted'><code>{e(d['path'])}</code>{took}</div>")
             tiles = [
                 ("Deduplicated size", fmt_bytes(t.get("unique_bytes"))),
                 ("Logical size", fmt_bytes(t.get("logical_bytes"))),
@@ -940,33 +1186,34 @@ def render_page(scanner: Scanner) -> str:
                 ("Unreadable indexes", t.get("index_errors", "–")),
                 ("Stale groups", t.get("stale_groups", "–")),
             ]
+            # The disk box comes first and is always shown; the other boxes only once
+            # this datastore's first scan has completed.
+            disk = d.get("disk") or live_disk(scanner, d["name"])
             w("<div class='tiles'>")
-            for lab, val in tiles:
-                w(f"<div class='tile'><b>{e(str(val))}</b><span>{e(lab)}</span></div>")
-            disk = d.get("disk")
             if disk:
-                w(f"<div class='tile'><b>{disk['used_pct']}%</b><span>Disk used · "
-                  f"{e(fmt_bytes(disk['used']))} of {e(fmt_bytes(disk['total']))}</span>"
-                  f"<div class='bar'><i style='width:{min(100, disk['used_pct'])}%'></i></div></div>")
+                w(disk_tile(disk))
+            if d.get("finished_at"):
+                for lab, val in tiles:
+                    w(f"<div class='tile'><b>{e(str(val))}</b><span>{e(lab)}</span></div>")
             w("</div>")
             groups = d.get("groups", [])
             if groups:
-                w("<table class='sortable'><thead><tr><th>Status</th><th>Name</th>"
-                  "<th class='n'>Snapshots</th><th>Newest snapshot</th>"
+                w("<table class='sortable'><thead><tr><th>Status</th>"
+                  "<th>Description</th><th class='n'>Snapshots</th><th>Newest snapshot</th>"
                   "<th class='n'>Referenced</th><th class='n'>Only this group</th>"
                   "<th class='n'>Missing</th><th class='n'>Index errors</th></tr></thead><tbody>")
                 for g in sorted(groups, key=lambda x: -x["referenced_bytes"]):
                     age = g.get("newest_age_hours")
-                    age_html = fmt_snapshot_cell(g.get("newest_snapshot"), age)
+                    age_txt, age_full = fmt_snapshot(g.get("newest_snapshot"), age)
                     w(f"<tr><td data-v='{_STATUS_RANK.get(g['status'], 1)}'>"
                       f"<span class='badge b-{e(g['status'])}'>{e(g['status'])}</span></td>"
-                      f"<td title='{e(display_label(g['label']))}'>{e(g.get('description', ''))}</td>"
+                      f"<td class='tip' data-tip='{e(g['label'].removeprefix('ns/'))}'>{e(g.get('description') or '–')}</td>"
                       f"<td class='n'>{g['snapshots']}</td>"
-                      f"<td data-v='{age if age is not None else 1e9}'>{age_html}</td>"
+                      f"<td class='tip' data-tip='{e(age_full)}' data-v='{age if age is not None else 1e9}'>{e(age_txt)}</td>"
                       f"<td class='n' data-v='{g['referenced_bytes']}'>{e(fmt_bytes(g['referenced_bytes']))}</td>"
                       f"<td class='n' data-v='{g['exclusive_bytes']}'>{e(fmt_bytes(g['exclusive_bytes']))}</td>"
-                      f"<td class='n {'ok' if not g['missing_chunks'] else 'bad'}'>{g['missing_chunks']}</td>"
-                      f"<td class='n {'ok' if not g['index_errors'] else 'bad'}'>{g['index_errors']}</td></tr>")
+                      f"<td class='n {'v-ok' if not g['missing_chunks'] else 'v-bad'}'>{g['missing_chunks']}</td>"
+                      f"<td class='n {'v-ok' if not g['index_errors'] else 'v-bad'}'>{g['index_errors']}</td></tr>")
                 w("</tbody></table>")
             for key, title in (("missing_examples", "Missing chunk files (first 20)"),
                                ("error_examples", "Unreadable index files (first 20)")):
@@ -974,39 +1221,22 @@ def render_page(scanner: Scanner) -> str:
                     w(f"<details><summary>{e(title)}</summary><ul>"
                       + "".join(f"<li><code>{e(x)}</code></li>" for x in d[key]) + "</ul></details>")
             w("</div>")
+    # Configured datastores that have no result yet still get a section, so the page
+    # shows them on first load and before their first scan.
+    shown = {d.get("name") for d in (data or {}).get("datastores", [])}
+    for name in cfg.datastores:
+        if name not in shown:
+            w(f"<div class='card'><div class='ds-head'><h2>{e(name)} <span class='badge b-unknown'>unknown</span></h2>"
+              f"{ds_scan_button(scanner, name)}</div>"
+              + (f"<div class='muted'><code>{e(path)}</code></div>" if (path := configured_path(name)) else "")
+              + (f"<div class='tiles'>{disk_tile(disk)}</div>" if (disk := live_disk(scanner, name)) else "")
+              + "<div class='muted'>Not scanned yet.</div></div>")
     w("<div class='muted'>“Referenced” is the deduplicated size of all chunks a group uses "
       "(what PBS_Chunk_Checker reports). “Only this group” is the space that would be freed "
       "after pruning the group and running garbage collection. "
       "JSON: <a href='api/status'>api/status</a> · Prometheus: <a href='metrics'>metrics</a></div>")
     w(f"</main><script>{PAGE_JS}</script></body></html>")
     return "".join(out)
-
-
-def render_main(scanner: Scanner) -> str:
-    """The contents of <main>, which is what the event stream sends to the page."""
-    page = render_page(scanner)
-    return page.split("<main>", 1)[1].rsplit("</main>", 1)[0]
-
-
-_PROGRESS_RE = re.compile(r"<div id='progress'.*?</div>", re.S)
-
-
-def split_progress(main_html: str) -> Tuple[str, str]:
-    """Separate the progress line from the rest of the page content."""
-    m = _PROGRESS_RE.search(main_html)
-    prog = m.group(0) if m else ""
-    return main_html.replace(prog, "", 1), prog
-
-
-def sse_event(name: str, html_text: str) -> bytes:
-    """One named server-sent event carrying HTML as a JSON string."""
-    return f"event: {name}\ndata: {json.dumps(html_text)}\n\n".encode("utf-8")
-
-
-def sse_message(scanner: Scanner) -> bytes:
-    """The content event for the current state (used by tests and the stream)."""
-    content, _ = split_progress(render_main(scanner))
-    return sse_event("content", content)
 
 
 # =============================================================================
@@ -1035,38 +1265,24 @@ def make_handler(scanner: Scanner):
         def _json(self, code: int, obj: Any) -> None:
             self._send(code, json.dumps(obj, indent=1), "application/json")
 
-        def _events(self) -> None:
-            """Keep the connection open and push the page content whenever it changes."""
+        def _stream_progress(self) -> None:
+            """Server-sent events: push the scan progress once a second until the client leaves."""
+            if self.command == "HEAD":
+                self._send(200, "", "text/event-stream")
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("X-Accel-Buffering", "no")
             self.end_headers()
-            last = -1
-            last_content: Optional[str] = None
-            last_progress: Optional[str] = None
             try:
                 while True:
-                    with scanner._changed:
-                        if scanner.version == last:
-                            scanner._changed.wait(timeout=15)
-                    if scanner.version == last:
-                        self.wfile.write(b": keepalive\n\n")
-                    else:
-                        last = scanner.version
-                        # Send the table only when its contents change, so hover
-                        # tooltips are not lost on every progress tick.
-                        content, progress = split_progress(render_main(scanner))
-                        if content != last_content:
-                            self.wfile.write(sse_event("content", content))
-                            last_content = content
-                        if progress != last_progress:
-                            self.wfile.write(sse_event("progress", progress))
-                            last_progress = progress
-                        time.sleep(0.5)  # coalesce bursts of progress updates
+                    payload = json.dumps(scanner.progress.snapshot())
+                    self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
                     self.wfile.flush()
-            except OSError:
-                return  # the browser went away
+                    time.sleep(1)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
         def do_HEAD(self) -> None:
             self.do_GET()
@@ -1076,12 +1292,12 @@ def make_handler(scanner: Scanner):
             if path in ("/", "/index.html"):
                 self._send(200, render_page(scanner), "text/html; charset=utf-8")
             elif path == "/api/status":
-                data = scanner.current()
+                data = scanner.latest()
                 self._json(200, data if data else {"status": STATUS_UNKNOWN, "datastores": []})
-            elif path == "/api/events":
-                self._events()
             elif path == "/api/progress":
                 self._json(200, scanner.progress.snapshot())
+            elif path == "/api/events":
+                self._stream_progress()
             elif path == "/metrics":
                 self._send(200, prometheus_metrics(scanner), "text/plain; version=0.0.4")
             elif path == "/healthz":
@@ -1090,15 +1306,30 @@ def make_handler(scanner: Scanner):
                 self._send(404, "not found\n", "text/plain")
 
         def do_POST(self) -> None:
-            path = self.path.split("?", 1)[0]
+            path, _, query = self.path.partition("?")
+            if path == "/api/scan/stop":
+                if scanner.request_cancel():
+                    self._json(HTTPStatus.ACCEPTED, {"stopping": True})
+                else:
+                    self._json(HTTPStatus.CONFLICT, {"stopping": False, "error": "no scan running"})
+                return
             if path != "/api/scan":
                 self._send(404, "not found\n", "text/plain")
                 return
             if not scanner.cfg.allow_manual_scan:
                 self._json(HTTPStatus.FORBIDDEN, {"error": "manual scans are disabled"})
                 return
-            if scanner.request_scan():
-                self._json(HTTPStatus.ACCEPTED, {"started": True})
+            params = urllib.parse.parse_qs(query)
+            only = None
+            if params.get("datastore"):
+                name = params["datastore"][0]
+                known = set(scanner.cfg.datastores) | {d.get("name") for d in (scanner.latest() or {}).get("datastores", [])}
+                if name not in known:
+                    self._json(HTTPStatus.BAD_REQUEST, {"error": f"unknown datastore: {name}"})
+                    return
+                only = [name]
+            if scanner.request_scan(only):
+                self._json(HTTPStatus.ACCEPTED, {"started": True, "datastores": only or "all"})
             else:
                 self._json(HTTPStatus.CONFLICT, {"started": False, "error": "scan already running"})
 
