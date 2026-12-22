@@ -321,7 +321,20 @@ class Progress:
         with self._lock:
             data = dict(self._data)
         if "phase_started" in data:
-            data["phase_elapsed"] = fmt_duration(time.time() - data["phase_started"])
+            elapsed = time.time() - data["phase_started"]
+            data["phase_elapsed"] = fmt_duration(elapsed)
+            # Estimated time left, from the rate so far in this stage (chunks already
+            # known from earlier groups are not counted, they take no time).
+            if data.get("phase") == "chunks" and "chunk_total" in data:
+                done = data.get("chunk_done", 0) - data.get("chunk_known", 0)
+                left = data["chunk_total"] - data.get("chunk_done", 0)
+            elif data.get("phase") == "indexes" and data.get("index_total"):
+                done = data.get("index_done", 0)
+                left = data["index_total"] - done
+            else:
+                done, left = 0, 0
+            if done > 0 and left > 0 and elapsed > 0:
+                data["phase_eta"] = fmt_duration(left * elapsed / done)
         return data
 
 
@@ -474,7 +487,7 @@ def scan_datastore(name: str, cfg: Config, progress: Progress,
                     stat_map[d] = fut.result()
                     size_so_far += stat_map[d][0]
                     progress.update(chunk_done=known + k, chunk_total=len(digest_counter),
-                                    chunk_size=fmt_bytes(size_so_far))
+                                    chunk_known=known, chunk_size=fmt_bytes(size_so_far))
             for d in new_digests:
                 size, missing = sizes[d] if d in sizes else stat_map[d]
                 chunk_map[bytes.fromhex(d)] = (size << OWNER_BITS) | (gi + 1)
@@ -955,10 +968,10 @@ function stageBar(p){
 function stageText(p){
   if(p.phase==='indexes'&&p.index_total){
     var ip=(p.index_done*100/p.index_total).toFixed(2);
-    return 'Index '+p.index_done+'/'+p.index_total+' ('+ip+'%) | '+(p.phase_elapsed||'');}
+    return 'Index '+p.index_done+'/'+p.index_total+' ('+ip+'%) | '+(p.phase_elapsed||'')+(p.phase_eta?' | about '+p.phase_eta+' left':'');}
   if(p.phase==='chunks'&&p.chunk_total){
     var cp=(p.chunk_done*100/p.chunk_total).toFixed(2);
-    return 'Chunk '+p.chunk_done+'/'+p.chunk_total+' ('+cp+'%) | Size so far: '+(p.chunk_size||'0 B')+' | '+(p.phase_elapsed||'');}
+    return 'Chunk '+p.chunk_done+'/'+p.chunk_total+' ('+cp+'%) | Size so far: '+(p.chunk_size||'0 B')+' | '+(p.phase_elapsed||'')+(p.phase_eta?' | about '+p.phase_eta+' left':'');}
   return '';
 }
 function renderProgress(p){
