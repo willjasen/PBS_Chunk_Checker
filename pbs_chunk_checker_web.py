@@ -930,6 +930,7 @@ td.v-ok{color:#3fb950}td.v-bad{color:#f85149;font-weight:600}
 td.tip{position:relative;cursor:help}td.tip:hover::after{content:attr(data-tip);position:absolute;left:0;top:100%;z-index:10;background:#2d333b;color:#e6edf3;border:1px solid #444c56;border-radius:6px;padding:4px 8px;white-space:nowrap;font-size:12px;pointer-events:none}
 ul.problems{margin:8px 0;padding-left:20px}button{font:inherit;padding:6px 14px;border-radius:8px;
 border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}button:disabled{opacity:.5;cursor:default}
+.scan-label{display:flex;justify-content:space-between;align-items:baseline;gap:12px}.scan-eta{margin-left:auto;white-space:nowrap}
 .bar{height:6px;background:var(--line);border-radius:3px;overflow:hidden;margin-top:4px}.bar>i{display:block;height:100%;background:var(--fg)}
 .ds-head{display:flex;justify-content:space-between;align-items:center;gap:12px}.ds-head h2{margin:0}
 details summary{cursor:pointer;color:var(--muted);margin-top:8px}code{font-size:12px}
@@ -999,7 +1000,10 @@ function renderProgress(p){
     if(sb){
       var col=mixBlueGreen(sb.f);
       var lab=document.createElement('div');lab.className='scan-label';
-      lab.textContent=stageText(p);lab.style.color=col;
+      var full=stageText(p),m=full.match(/^(.*?)( \\| about .*)$/);
+      lab.style.color=col;
+      var lt=document.createElement('span');lt.textContent=m?m[1]:full;lab.appendChild(lt);
+      if(m){var et=document.createElement('span');et.className='scan-eta';et.textContent=m[2].slice(3);lab.appendChild(et);}
       var track=document.createElement('div');track.className='bar scan-bar';
       var fill=document.createElement('i');fill.style.width=(sb.f*100).toFixed(2)+'%';fill.style.background=col;
       track.appendChild(fill);
