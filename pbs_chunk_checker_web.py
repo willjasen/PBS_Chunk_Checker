@@ -1137,6 +1137,10 @@ def render_page(scanner: Scanner) -> str:
     w("<div id='progress' class='card muted' hidden></div>")
     w("<div id='live' class='muted'></div>")
 
+    # A saved result only counts as a finished scan if a datastore in it finished
+    # (a scan that failed or was stopped before any datastore finished does not).
+    if data and not any(d.get("finished_at") for d in data.get("datastores", [])) and not data.get("live"):
+        data = None
     if not data:
         w("<div class='card'><div class='hero'><span class='badge b-unknown'>unknown</span>"
           "<div>No scan has finished yet. The first scan runs at startup and can take a long time "
