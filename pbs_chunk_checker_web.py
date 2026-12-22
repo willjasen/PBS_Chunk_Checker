@@ -1079,6 +1079,14 @@ def live_disk(scanner: Scanner, name: str) -> Optional[Dict[str, Any]]:
             "used_pct": round(du.used / du.total * 100.0, 2) if du.total else 0.0}
 
 
+def configured_path(name: str) -> str:
+    """The on-disk path of a configured datastore, or '' if it cannot be resolved."""
+    try:
+        return str(pcc.get_datastore_path(name))
+    except (Exception, SystemExit):  # the checker exits when a datastore cannot be found
+        return ""
+
+
 def disk_color(pct: float) -> str:
     """Green at 0%, yellow at 50%, red at 100% (the fill colour of the disk-used bar)."""
     stops = [(0.0, (34, 197, 94)), (50.0, (234, 179, 8)), (100.0, (239, 68, 68))]
@@ -1156,8 +1164,9 @@ def render_page(scanner: Scanner) -> str:
             w(f"<div class='card'><div class='ds-head'><h2>{e(d['name'])} <span class='badge b-{e(d['status'])}'>"
               f"{e(d['status'])}</span></h2>{ds_scan_button(scanner, d['name'])}</div>")
             if d.get("path"):
-                w(f"<div class='muted'><code>{e(d['path'])}</code> · scanned in "
-                  f"{e(fmt_duration(d.get('duration_seconds')))}</div>")
+                took = (f" · scanned in {e(fmt_duration(d['duration_seconds']))}"
+                        if d.get("duration_seconds") is not None else "")
+                w(f"<div class='muted'><code>{e(d['path'])}</code>{took}</div>")
             tiles = [
                 ("Deduplicated size", fmt_bytes(t.get("unique_bytes"))),
                 ("Logical size", fmt_bytes(t.get("logical_bytes"))),
@@ -1211,6 +1220,7 @@ def render_page(scanner: Scanner) -> str:
         if name not in shown:
             w(f"<div class='card'><div class='ds-head'><h2>{e(name)} <span class='badge b-unknown'>unknown</span></h2>"
               f"{ds_scan_button(scanner, name)}</div>"
+              + (f"<div class='muted'><code>{e(path)}</code></div>" if (path := configured_path(name)) else "")
               + (f"<div class='tiles'>{disk_tile(disk)}</div>" if (disk := live_disk(scanner, name)) else "")
               + "<div class='muted'>Not scanned yet.</div></div>")
     w("<div class='muted'>“Referenced” is the deduplicated size of all chunks a group uses "
