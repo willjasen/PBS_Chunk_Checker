@@ -199,6 +199,32 @@ def first_line(text: str, limit: int = 120) -> str:
     return stripped.splitlines()[0][:limit] if stripped else ""
 
 
+def fetch_group_comments_cli(datastore: str, namespaces: Set[str]) -> Dict[Tuple[str, str, str], str]:
+    """First line of each backup group's comment, from PBS's own group list.
+
+    Uses the same ``proxmox-backup-debug api get`` call as the rest of the tool, so no
+    token is needed. Returns an empty mapping when the call fails."""
+    out: Dict[Tuple[str, str, str], str] = {}
+    for ns in sorted(namespaces):
+        cmd = ["proxmox-backup-debug", "api", "get", f"/admin/datastore/{datastore}/groups"]
+        if ns:
+            cmd += ["--ns", ns]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            rows = json.loads(proc.stdout or "[]")
+        except Exception as exc:  # the description is optional; never fail the scan over it
+            log(f"Could not read group comments for {datastore} ns={ns or 'root'}: {exc}")
+            continue
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            key = (ns, row.get("backup-type", ""), str(row.get("backup-id", "")))
+            out[key] = first_line(row.get("comment") or "")
+    return out
+
+
 def fetch_group_comments(datastore: str, namespaces: Set[str]) -> Dict[Tuple[str, str, str], str]:
     """First line of the newest snapshot's comment for each backup group, read from the local PBS API.
 
@@ -389,7 +415,9 @@ def scan_datastore(name: str, cfg: Config, progress: Progress,
     group_namespaces: Set[str] = set()
     for gpath in groups:
         group_namespaces.add((pcc._extract_guest_location(ds_path, gpath) or ("", "", ""))[0])
-    comments = fetch_group_comments(name, group_namespaces)
+    comments = fetch_group_comments_cli(name, group_namespaces)
+    for key, text in fetch_group_comments(name, group_namespaces).items():
+        comments.setdefault(key, text)
     # digest (32 raw bytes) -> (size << OWNER_BITS) | owner, where owner is the
     # index + 1 of the only group using the chunk, or 0 once a second group uses it.
     # One packed int per chunk keeps memory low on datastores with millions of chunks.
