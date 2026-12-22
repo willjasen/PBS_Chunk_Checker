@@ -928,7 +928,7 @@ ul.problems{margin:8px 0;padding-left:20px}button{font:inherit;padding:6px 14px;
 border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}button:disabled{opacity:.5;cursor:default}
 .bar{height:6px;background:var(--line);border-radius:3px;overflow:hidden;margin-top:4px}.bar>i{display:block;height:100%;background:var(--fg)}
 .ds-head{display:flex;justify-content:space-between;align-items:center;gap:12px}.ds-head h2{margin:0}
-details summary{cursor:pointer;color:var(--muted);margin-top:8px}code{font-size:12px}
+details summary{cursor:pointer;color:var(--muted);margin-top:8px}.scan-label{display:flex;justify-content:space-between;align-items:baseline;gap:12px}.scan-eta{white-space:nowrap;margin-left:auto}code{font-size:12px}
 """
 
 PAGE_JS = """
@@ -968,11 +968,14 @@ function stageBar(p){
 function stageText(p){
   if(p.phase==='indexes'&&p.index_total){
     var ip=(p.index_done*100/p.index_total).toFixed(2);
-    return 'Index '+p.index_done+'/'+p.index_total+' ('+ip+'%) | '+(p.phase_elapsed||'')+(p.phase_eta?' | about '+p.phase_eta+' left':'');}
+    return 'Index '+p.index_done+'/'+p.index_total+' ('+ip+'%) | '+(p.phase_elapsed||'');}
   if(p.phase==='chunks'&&p.chunk_total){
     var cp=(p.chunk_done*100/p.chunk_total).toFixed(2);
-    return 'Chunk '+p.chunk_done+'/'+p.chunk_total+' ('+cp+'%) | Size so far: '+(p.chunk_size||'0 B')+' | '+(p.phase_elapsed||'')+(p.phase_eta?' | about '+p.phase_eta+' left':'');}
+    return 'Chunk '+p.chunk_done+'/'+p.chunk_total+' ('+cp+'%) | Size so far: '+(p.chunk_size||'0 B')+' | '+(p.phase_elapsed||'');}
   return '';
+}
+function etaText(p){
+  return p.phase_eta?'about '+p.phase_eta+' left':'';
 }
 function renderProgress(p){
   lastP=p;
@@ -995,7 +998,9 @@ function renderProgress(p){
     if(sb){
       var col=mixBlueGreen(sb.f);
       var lab=document.createElement('div');lab.className='scan-label';
-      lab.textContent=stageText(p);lab.style.color=col;
+      var lt=document.createElement('span');lt.textContent=stageText(p);
+      var le=document.createElement('span');le.className='scan-eta';le.textContent=etaText(p);
+      lab.appendChild(lt);lab.appendChild(le);lab.style.color=col;
       var track=document.createElement('div');track.className='bar scan-bar';
       var fill=document.createElement('i');fill.style.width=(sb.f*100).toFixed(2)+'%';fill.style.background=col;
       track.appendChild(fill);
